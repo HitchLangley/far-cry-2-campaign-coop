@@ -4037,13 +4037,22 @@ static void mount_tick(unsigned long long id, unsigned long long lid, BYTE *obj,
             logf_("mount: puppet %llu told to use gun %llu (try %d)", id, g_ndp_j[i].mount, g_ndp_j[i].mtries);
             return;
         }
-        /* resting or not activated yet: first back to xIdle */
+        /* resting or not activated yet: first back to xIdle. Firing its rifle: abort. stopshooting counts only at the end of
+         * the shoot animation, which the host's gunner pose had replaced: the puppet stayed in FireBullets for good. Among
+         * the shells: reload_abort */
         if (st && now - g_ndp_j[i].mt > 1000) {
-            unsigned s = state_takes(st, 0xB66604ADu) ? 0xB66604ADu : *(unsigned *)st == (unsigned)(g_base + 0xF481A4) ? 0x0BF63BECu : 0;
+            unsigned s = state_takes(st, 0xB66604ADu) ? 0xB66604ADu : *(unsigned *)st == (unsigned)(g_base + 0xF481A4) ? 0x0BF63BECu :
+                         state_takes(st, 0xFAB5B424u) ? 0xFAB5B424u : state_takes(st, 0x78D1783Du) ? 0x78D1783Du : 0;
             static unsigned nl;
             g_ndp_j[i].mt = now;
             if (s) pawn_state_event(pw, s);
-            if (nl++ < 60) logf_("mount: puppet %llu cannot use the gun yet, state vt %x, signal %08x", id, *(unsigned *)st - (unsigned)g_base, s);
+            if (nl++ < 60) {
+                char sk[120] = "";
+                int q, ns = *(int *)(st + 0x10);
+                const BYTE *se = *(const BYTE **)(st + 0xC);
+                if (ns > 0 && ns <= 200 && !IsBadReadPtr(se, ns * 0x24)) for (q = 0; q < ns && q < 10; q++) sprintf(sk + strlen(sk), " %08x", *(unsigned *)(se + q * 0x24 + 0x10));
+                logf_("mount: puppet %llu cannot use the gun yet, state vt %x, signal %08x, takes%s", id, *(unsigned *)st - (unsigned)g_base, s, sk);
+            }
         }
         if (!g_ndp_j[i].since_mg) g_ndp_j[i].since_mg = now;
         if (now - g_ndp_j[i].since_mg < 8000) return;
@@ -4087,7 +4096,7 @@ static void mount_fire(int j, BYTE *obj, unsigned pulls, const float *shot, DWOR
         if (m) { np_q(m + 0xAC, gp[j], 360.0f); np_q(m + 0xC0, gy[j], 360.0f); np_q(m + 0xD4, gp[j], 360.0f); np_q(m + 0xE8, gy[j], 360.0f); }
         if (pd) { *(float *)(pd + 0x178) = gp[j]; *(float *)(pd + 0x17C) = 0; *(float *)(pd + 0x180) = gy[j]; }
     }
-    if (pt[j] && now - pt[j] < 260 && g_np[j].mem) {
+    if (pt[j] && now - pt[j] < 260 && g_np[j].mem && state_takes(st, SIG_LEAVE_MG)) {   /* at the gun: its own rifle got the gun's shots and never left the fire state */
         /* where the bullets land: without this block (NetPlayer hands it to the weapon, FUN_1012f130) the fire state loops
          * and no bullet is made */
         float mo[3], ml;
