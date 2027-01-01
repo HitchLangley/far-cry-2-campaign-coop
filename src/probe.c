@@ -567,6 +567,7 @@ static int g_npcrespawn;            /* npcrespawn 1: replace puppets that run an
 static void npc_anim_apply(BYTE *mb);
 static int g_reinfblock = 1;         /* reinfblock 0|1: the joiner's world spawns no reinforcements of its own */
 static int g_npcdiff;                /* npcdiff 0|1: log each live puppet's error against the host once a second */
+static int g_npcbullets = 1;   /* npcbullets 0|1: the host sends an NPC's bullets, not only its trigger pulls */
 static int g_npcfire = 1;   /* npcfire 0|1: puppets replay the host's trigger pulls */
 static int g_npcfirevar = 1;  /* npcfirevar 0 block only | 1 + event 0x121ADE93 | 2 + request FUN_1012F130 | 3 + both (research: which call crashes) */
 static int g_npcnofire;  /* npcnofire 0|1 (test): puppets on the joiner do not fire */
@@ -1104,6 +1105,26 @@ static void pawn_state_event(BYTE *pawn, unsigned hash)
 {
     void *drv = ((void *(__attribute__((thiscall)) *)(void *))(*(void ***)pawn)[0x78 / 4])(pawn);
     if (drv) ((void (__attribute__((thiscall)) *)(void *, unsigned))(g_base + 0x29DA10))(drv, hash);
+}
+/* the current state object of the pawn's main state machine (the second one; the first runs the reaction layer) */
+static BYTE *pawn_state_of(BYTE *obj)
+{
+    BYTE *pw = ((BYTE *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDE39C)), *drv, *ma, *st;
+    if (!pw || !(drv = ((BYTE *(__attribute__((thiscall)) *)(void *))(*(void ***)pw)[0x78 / 4])(pw)) || IsBadReadPtr(drv, 0x14) || *(int *)(drv + 0x10) < 2) return NULL;
+    ma = (*(BYTE ***)(drv + 0xC))[1];
+    if (!ma || IsBadReadPtr(ma, 0x40) || !(st = *(BYTE **)(ma + 0x18)) || IsBadReadPtr(st, 0x14)) return NULL;
+    return st;
+}
+/* does this state have a way out on that signal (FUN_102ce5c0) */
+static int state_takes(const BYTE *st, unsigned sig)
+{
+    const BYTE *e;
+    int q, n;
+    if (!st || IsBadReadPtr(st, 0x14) || (n = *(int *)(st + 0x10)) <= 0 || n > 200) return 0;
+    e = *(const BYTE **)(st + 0xC);
+    if (IsBadReadPtr(e, n * 0x24)) return 0;
+    for (q = 0; q < n; q++) if (*(unsigned *)(e + q * 0x24 + 0x10) == sig) return 1;
+    return 0;
 }
 static BYTE *veh_impl(unsigned long long id)
 {
@@ -1824,6 +1845,8 @@ static void native_cmd(const char *ln)
         g_npcnofire = n; logf_("npcnofire %d", n);
     } else if (sscanf(ln, "npcfirevar %d", &n) == 1) {
         g_npcfirevar = n; logf_("npcfirevar %d", n);
+    } else if (sscanf(ln, "npcbullets %d", &n) == 1) {
+        g_npcbullets = n; logf_("npcbullets %d", n);
     } else if (sscanf(ln, "npcfire %d", &n) == 1) {
         g_npcfire = n; logf_("npcfire %d", n);
     } else if (sscanf(ln, "hplock %llu", &id) == 1) {
@@ -1923,6 +1946,31 @@ static void native_cmd(const char *ln)
         int *nl = al ? &g_sig_nallow : &g_sig_ndeny;
         if (!sig_listed(l, *nl, (unsigned)a) && *nl < 32) l[(*nl)++] = (unsigned)a;
         logf_("%s %08lx (%d listed)", al ? "sigallow" : "sigdeny", a, *nl);
+    } else if (sscanf(ln, "drvdump %llu", &id) == 1) {
+        /* drvdump <id>: the signals the current state (+0x18) of each of the pawn's state machines takes (FUN_102ce5c0: state +0xC/+0x10,
+         * 0x24 bytes each, signal at +0x10, state time +0x2C), the queue (+0x1C/+0x20) and the pawn's flags */
+        BYTE *pw = pawn_comp_of(id), *pd = pw ? *(BYTE **)(pw + 0x10) : NULL, *drv = pw ? (BYTE *)((void *(__attribute__((thiscall)) *)(void *))(*(void ***)pw)[0x78 / 4])(pw) : NULL;
+        if (!drv || IsBadReadPtr(drv, 0x14) || !pd) logf_("drvdump %llu: no driver", id);
+        else {
+            int c = *(int *)(drv + 0x10), mi, l, q;
+            logf_("drvdump %llu: %d machines, flags want %08x %08x has %08x %08x", id, c, *(unsigned *)(pd + 0x144), *(unsigned *)(pd + 0x148), *(unsigned *)(pd + 0x2D4), *(unsigned *)(pd + 0x2D8));
+            hexdump_(drv, 0x20);
+            for (mi = 0; mi < c && mi < 8; mi++) {
+                BYTE *arr = *(BYTE **)(drv + 0xC), *ma, *st;
+                char b[900]; int o = 0;
+                if (IsBadReadPtr(arr + 4 * mi, 4) || IsBadReadPtr(ma = *(BYTE **)(arr + 4 * mi), 0x40)) { logf_("  machine %d unreadable", mi); continue; }
+                for (l = 0; l < 2; l++) {
+                    BYTE *e; int n2;
+                    st = *(BYTE **)(ma + 0x18);
+                    if (!l && (!st || IsBadReadPtr(st, 0x40))) continue;
+                    e = l ? *(BYTE **)(ma + 0x1C) : *(BYTE **)(st + 0xC); n2 = l ? *(int *)(ma + 0x20) : *(int *)(st + 0x10);
+                    o += snprintf(b + o, sizeof b - o, l ? " | queue" : "sinks");
+                    for (q = 0; q < n2 && q < 80 && !IsBadReadPtr(e + q * (l ? 4 : 0x24), l ? 4 : 0x24) && o < 860; q++) o += snprintf(b + o, sizeof b - o, " %08x", *(unsigned *)(e + (l ? q * 4 : q * 0x24 + 0x10)));
+                }
+                { BYTE *s2 = *(BYTE **)(ma + 0x18); int ok = s2 && !IsBadReadPtr(s2, 0x40);
+                  logf_("  drvm %llu %d %p state %p vt %x [%08x %08x %08x] time %.2f byte34 %u: %s", id, mi, ma, s2, ok ? *(unsigned *)s2 - (unsigned)g_base : 0, ok ? *(unsigned *)(s2 + 4) : 0, ok ? *(unsigned *)(s2 + 8) : 0, ok && !IsBadReadPtr(*(void **)(s2 + 8), 0x10) ? (*(unsigned **)(s2 + 8))[2] : 0, ok ? *(float *)(s2 + 0x2C) : 0, ma[0x34], b); }
+            }
+        }
     } else if (sscanf(ln, "pawnsig %llu %lx", &id, &a) == 2) {
         /* pawnsig <id> <signal crc32>: a signal for the pawn's GO state machine (e.g. b2b02045 entervehicle_new) */
         BYTE *pw = pawn_comp_of(id);
@@ -2280,7 +2328,7 @@ static unsigned __attribute__((thiscall)) shot_hook(void *self, int *ev)
 /* host: the bullets of synced NPCs. Their base beautifier gets CWeaponEventFireBullet in its event slot (vf+0x54) like a
  * player's; a private copy of that class vtable records the impact point per NPC, sent in NpcEnt.shot */
 static void *g_nbt_vt[0x80], *g_nbt_orig;
-static struct { unsigned long long id; BYTE *bt; float p[3]; } g_nbs[32];
+static struct { unsigned long long id; BYTE *bt; float p[3]; DWORD t; unsigned n, sent; } g_nbs[64];   /* n: bullets, points of one frame (pellets, walls shot through) count once */
 static unsigned __attribute__((thiscall)) nbt_hook(void *self, int *ev)
 {
     if (ev && !IsBadReadPtr(ev, 0x68)) {
@@ -2288,7 +2336,7 @@ static unsigned __attribute__((thiscall)) nbt_hook(void *self, int *ev)
         BYTE *ty = ((type_t)(*(void ***)ev)[1])(ev);
         if (ty && *(unsigned *)(ty + 4) > 3 && *(unsigned *)(ty + 0x14) == *(unsigned *)(g_base + 0xFE15F8)) {
             int i;
-            static unsigned nlog; for (i = 0; i < 32; i++) if (g_nbs[i].bt == self) { memcpy(g_nbs[i].p, (BYTE *)ev + 0x40, 12); break; } if (nlog++ < 20) logf_("npc bullets: bullet event, slot %d, point (%.1f %.1f %.1f)", i, *(float *)((BYTE *)ev + 0x40), *(float *)((BYTE *)ev + 0x44), *(float *)((BYTE *)ev + 0x48));
+            static unsigned nlog; for (i = 0; i < 64; i++) if (g_nbs[i].bt == self) { DWORD tn = GetTickCount(); memcpy(g_nbs[i].p, (BYTE *)ev + 0x40, 12); if (tn - g_nbs[i].t > 40) { g_nbs[i].t = tn; g_nbs[i].n++; } break; } if (nlog++ < 20) logf_("npc bullets: bullet event, slot %d, point (%.1f %.1f %.1f)", i, *(float *)((BYTE *)ev + 0x40), *(float *)((BYTE *)ev + 0x44), *(float *)((BYTE *)ev + 0x48));
         }
     }
     return ((bt_event_t)g_nbt_orig)(self, ev);
@@ -2311,10 +2359,17 @@ static float *nbt_point(unsigned long long id, BYTE *obj)
         } else if (vt[0x54 / 4] != g_nbt_orig || memcmp(vt, g_nbt_vt, 0x54)) return NULL;
         *(void ***)bt = g_nbt_vt;
     }
-    for (i = 0; i < 32; i++) { if (g_nbs[i].id == id) { g_nbs[i].bt = bt; return g_nbs[i].p; } if (fr < 0 && !g_nbs[i].id) fr = i; }
-    if (fr < 0) fr = (int)(id % 32);
-    g_nbs[fr].id = id; g_nbs[fr].bt = bt; memset(g_nbs[fr].p, 0, 12);
+    for (i = 0; i < 64; i++) { if (g_nbs[i].id == id) { g_nbs[i].bt = bt; return g_nbs[i].p; } if (fr < 0 && !g_nbs[i].id) fr = i; }
+    if (fr < 0) fr = (int)(id % 64);
+    memset(&g_nbs[fr], 0, sizeof g_nbs[fr]); g_nbs[fr].id = id; g_nbs[fr].bt = bt;
     return g_nbs[fr].p;
+}
+
+static unsigned nbt_count(unsigned long long id)
+{
+    int i;
+    for (i = 0; i < 64; i++) if (g_nbs[i].id == id) return g_nbs[i].n;
+    return 0;
 }
 
 static void shot_hook_install(BYTE *obj)
@@ -3294,7 +3349,7 @@ static void hit_tick(DWORD now)
 typedef struct { unsigned long long id; float pos[3]; int vel[3], aim[4]; unsigned char s104, s11c, s110, pad; float hp, hpmax; unsigned pulls; float shot[3]; unsigned char ast, ast2, zk, zf; } NpcEnt;   /* ast/ast2: the AI agent's combat state +0x274/+0x278 (town alarm) */
 typedef struct { unsigned magic, seq, count, total; unsigned long long zone; NpcEnt e[NPC_MAX]; } NpcPkt;   /* total: bit 31 = the host's town alarm; zone: its id (status +0x1A0) */   /* count in this datagram, total in the host's list */
 #pragma pack(pop)
-static struct { unsigned long long id; BYTE *mem, *obj; unsigned shots, fires; BYTE lastfire; void *wcur; int wmode; char wname[64]; unsigned wcat; DWORD wsent; unsigned lastact, animhash; DWORD animsent; } g_nh[NPC_MAX];
+static struct { unsigned long long id; BYTE *mem, *obj; unsigned shots, fires, bseen, pseen, fired; BYTE lastfire; void *wcur; int wmode; char wname[64]; unsigned wcat; DWORD wsent; unsigned lastact, animhash; DWORD animsent; } g_nh[NPC_MAX];
 static int g_nh_n;
 /* cflog 0|1 (research, ceasefire): the player's ceasefire status ([[D+1607408]+0xC]: +0x198 "attacked from a ceasefire
  * zone", +0x199, +0x1A0 zone id; FUN_1095d5a0 sets it each tick from the NPC agents) and, on the host, per NPC agent
@@ -3636,7 +3691,7 @@ static int npc_has_netcomp(BYTE *obj)
     for (k = 0; cs && k < n && k < 64; k++) if (cs[k] && !IsBadReadPtr(cs[k], 4) && *(DWORD *)cs[k] == (DWORD)(g_base + 0xE1AE00)) return 1;
     return 0;
 }
-static struct { unsigned long long id; BYTE *mem, *obj; unsigned shots, fires; BYTE lastfire; void *wcur; int wmode; char wname[64]; unsigned wcat; DWORD wsent; unsigned lastact, animhash; DWORD animsent; } g_nb[NPC_MAX];  /* list being built */
+static struct { unsigned long long id; BYTE *mem, *obj; unsigned shots, fires, bseen, pseen, fired; BYTE lastfire; void *wcur; int wmode; char wname[64]; unsigned wcat; DWORD wsent; unsigned lastact, animhash; DWORD animsent; } g_nb[NPC_MAX];  /* list being built */
 static int g_nb_n;
 static unsigned long long g_nx[64];  /* ids never synced (buddies) */
 static int g_nx_n;
@@ -3854,7 +3909,9 @@ static void mount_call(unsigned long long gun, BYTE *obj, int on)
             ((void (__attribute__((thiscall)) *)(void *, unsigned *))(g_base + 0xE97C0))(bc, &h);
             mf_install(bc);
             for (j = 0; j < g_np_n; j++) if (g_np[j].obj == obj) g_np[j].mb = *(BYTE **)(bc + 0x28);
-            if (!on && (!*(void **)(bc + 0x2C) || **(unsigned **)(bc + 0x2C) != (unsigned)(g_base + 0xE16E98))) np_slot(obj, 0x2C, 0x608487bc, 0xFFFFFFFFu, 0xFFFFFFFFu);
+            if (!on && (!*(void **)(bc + 0x2C) || (**(unsigned **)(bc + 0x2C) != (unsigned)(g_base + 0xE16E98) && **(void ****)(bc + 0x2C) != g_nbt_vt))) {
+                np_slot(obj, 0x2C, 0x608487bc, 0xFFFFFFFFu, 0xFFFFFFFFu);
+            }
         }
         logf_("mount: puppet main beautifier vt %x -> %x, base vt %x (profile %08x%s)", before, main_beaut_vt(obj, NULL),
               bc && *(void **)(bc + 0x2C) ? **(unsigned **)(bc + 0x2C) - (unsigned)g_base : 0, h, g_mountprof ? "" : ", not set");
@@ -4111,7 +4168,7 @@ static void npc_host_tick(DWORD now)
         int j, changed = g_nb_n != g_nh_n;
         for (i = 0; i < g_nb_n; i++) {
             for (j = 0; j < g_nh_n && g_nh[j].id != g_nb[i].id; j++) ;
-            if (j < g_nh_n) { g_nb[i].mem = g_nh[j].mem; g_nb[i].shots = g_nh[j].shots; g_nb[i].fires = g_nh[j].fires; g_nb[i].lastfire = g_nh[j].lastfire; g_nb[i].wcur = g_nh[j].wcur; g_nb[i].wmode = g_nh[j].wmode; memcpy(g_nb[i].wname, g_nh[j].wname, 64); g_nb[i].wcat = g_nh[j].wcat; g_nb[i].lastact = g_nh[j].lastact; }
+            if (j < g_nh_n) { g_nb[i].mem = g_nh[j].mem; g_nb[i].shots = g_nh[j].shots; g_nb[i].bseen = g_nh[j].bseen; g_nb[i].pseen = g_nh[j].pseen; g_nb[i].fired = g_nh[j].fired; g_nb[i].fires = g_nh[j].fires; g_nb[i].lastfire = g_nh[j].lastfire; g_nb[i].wcur = g_nh[j].wcur; g_nb[i].wmode = g_nh[j].wmode; memcpy(g_nb[i].wname, g_nh[j].wname, 64); g_nb[i].wcat = g_nh[j].wcat; g_nb[i].lastact = g_nh[j].lastact; }
             else changed = 1;
         }
         memcpy(g_nh, g_nb, sizeof g_nh); g_nh_n = g_nb_n;
@@ -4174,7 +4231,20 @@ static void npc_host_tick(DWORD now)
             e->zk = aag && !IsBadReadPtr(aag + 0x998, 8) ? (unsigned char)*(int *)(aag + 0x998) : 0xFF;
             e->zf = aag && !IsBadReadPtr(aag + 0x998, 8) ? aag[0x99C] : 0xFF;
         }
-        e->pulls = g_nh[i].shots;
+        {
+            /* an automatic weapon fires on while the trigger is held: one pull, ten bullets. Only the pulls were sent, so a
+             * burst was one or two shots on the joiner (owner: "A sees it shoot, B sees no shots"). The larger of the two
+             * advances the count: a pull without a bullet event still shows */
+            unsigned b = nbt_count(e->id), db = b - g_nh[i].bseen, dp = g_nh[i].shots - g_nh[i].pseen;
+            g_nh[i].bseen = b; g_nh[i].pseen = g_nh[i].shots;
+            g_nh[i].fired += g_npcbullets && db > dp ? db : dp;
+            {
+                static unsigned tb, tp; static DWORD tl;
+                tb += db; tp += dp;
+                if (now - tl > 10000) { if (tb || tp) logf_("npcfire host: %u bullets, %u trigger pulls in %u ms", tb, tp, now - tl); tl = now; tb = tp = 0; }
+            }
+            e->pulls = g_nh[i].fired;
+        }
         n++;
     }
     if (g_npcanim)
@@ -4239,6 +4309,15 @@ static unsigned char g_np_rm[NPC_MAX];   /* puppet removed because the host no l
 typedef struct { DWORD t; float p[3], y; } NpSample;
 static NpSample g_np_s[NPC_MAX][8];
 static float g_np_step[NPC_MAX], g_np_drift[NPC_MAX];   /* npcdiff: fastest placement step (m/s), largest move between our placements */
+/* bullets this puppet really fired since the last call */
+static unsigned npf_bul(int q)
+{
+    static unsigned last[NPC_MAX];
+    unsigned n = nbt_count(g_np[q].id), d = n - last[q];
+    last[q] = n;
+    return d;
+}
+
 static unsigned g_np_sn[NPC_MAX];
 /* out: x y z yaw. No extrapolation: running ahead of a late state and being pulled back was a short teleport */
 static float npc_yaw_lerp(float a, float b, float f)
@@ -4650,7 +4729,7 @@ static void npc_place(int j, BYTE *obj, DWORD now)
              * aimed at us without a shot (owner, 2027-01-01). Forward = yaw + 90 degrees (as in npc_face) */
             const float *s = g_np[j].e.shot;
             float sx = s[0] - p[0], sy = s[1] - p[1], q = sx * sx + sy * sy;
-            if ((s[0] != 0 || s[1] != 0) && q > 1.0f && q < 150.0f * 150.0f) { p[3] = atan2f(sy, sx) - 1.5707963f; shooting = 1; }
+            if ((s[0] != 0 || s[1] != 0) && q > 9.0f && q < 150.0f * 150.0f) { p[3] = atan2f(sy, sx) - 1.5707963f; shooting = 1; }
         }
         if (g_npcyaw) { p[3] = npc_yaw_calm(j, now, p[3], shooting); g_np_yaw[j] = p[3]; g_np_yawt[j] = now | 1; }
     }
@@ -4693,6 +4772,23 @@ static void npc_anim_apply(BYTE *mb)
                 for (k = 0; k < NANM_VARS; k++) if (!own[k] || (g_npcanim == 2 && !move[k])) v[k] = g_np[j].av[k];
                 /* while the host NPC stands, its speed / turn inputs too: the puppet's own (v00 2.4 -> 0 while it caught
                  * up with the host position) made it step on the spot */
+                {
+                    static DWORD gl[NPC_MAX], gs[NPC_MAX];
+                    DWORD tn = GetTickCount();
+                    unsigned sn = g_np_sn[j];
+                    const NpSample *a = &g_np_s[j][(sn - 1) & 7], *b = &g_np_s[j][(sn - 3) & 7];
+                    float sp = sn > 3 && a->t != b->t ? sqrtf((a->p[0] - b->p[0]) * (a->p[0] - b->p[0]) + (a->p[1] - b->p[1]) * (a->p[1] - b->p[1])) * 1000.0f / (float)(a->t - b->t) : 0;
+                    float own = *(float *)&v[0x00];
+                    if (g_np[j].e.hp <= 0 || sp < 1.0f || own > 0.4f * sp) gs[j] = 0;
+                    else if (!gs[j]) gs[j] = tn | 1;
+                    else if (tn - gs[j] > 400 && tn - gl[j] > 1000) {
+                        const float *hv = (const float *)g_np[j].av;
+                        const int *ms = (const int *)((const BYTE *)v - 0x10 + 0x220);
+                        gl[j] = tn;
+                        logf_("glide: puppet %llu moves %.1f m/s, own v00 %.2f v01 %.2f v02 %.2f, host v00 %.2f v01 %.2f v02 %.2f, states %d %d %d, action %d, flag %d, sent vel %.1f %.1f", g_np[j].id, sp, own, *(float *)&v[1], *(float *)&v[2],
+                              hv[0], hv[1], hv[2], ms[0], ms[1], ms[2], (int)v[0x58], g_np[j].e.pad & 1, np_dq(g_np[j].mem + 0x70, 15), np_dq(g_np[j].mem + 0x84, 15));
+                    }
+                }
                 if (g_npcface && npc_standing(j)) { v[0x00] = g_np[j].av[0x00]; v[0x01] = g_np[j].av[0x01]; v[0x02] = g_np[j].av[0x02]; }
             }
             return;
@@ -4979,6 +5075,18 @@ static void npc_join_tick(DWORD now)
                 logf_("npcsync join: puppet %llu got its main beautifier late (vt %08x), it moves now", g_np[j].id, **(unsigned **)(bc + 0x28));
             }
         }
+        if (e->hp > 0 && g_np[j].mb && !ndp_mounted(g_np[j].id)) {
+            /* the network base beautifier (E16E98) takes speed and shots from the packets. The game replaced it with its own
+             * (E0F010) when it finished building an NPC we had already taken over: that puppet moved at the host's speed with
+             * a slow walk clip (owner: "one NPC just glides") and its shots were not replayed */
+            static DWORD bchk[NPC_MAX];
+            BYTE *bc = ((gcomp_t)(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDEAD4)), *bb = bc ? *(BYTE **)(bc + 0x2C) : NULL;
+            if (bc && now - bchk[j] > 500 && (!bb || (*(void ***)bb != g_nbt_vt && *(unsigned *)bb != (unsigned)(g_base + 0xE16E98)))) {
+                bchk[j] = now;
+                logf_("npcsync join: puppet %llu has base beautifier vt %x, network one put back", g_np[j].id, bb ? *(unsigned *)bb - (unsigned)g_base : 0);
+                np_slot(obj, 0x2C, 0x608487bc, 0xFFFFFFFFu, 0xFFFFFFFFu);
+            }
+        }
         /* the host stopped reporting a live NPC near us while its other NPCs still arrive and its list is not full: it left
          * the host's world (seen after the host's player was moved 80 m: two puppets stood frozen for 190 s). No statues */
         if (e->hp > 0 && now - g_np[j].last > 8000 && now - g_np_lastrx < 1000 && g_np_hostcount < NPC_MAX) {
@@ -5002,6 +5110,32 @@ static void npc_join_tick(DWORD now)
         {
             BYTE *pwc = ((void *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDE39C));
             g_np_drv[j] = pwc ? ((void *(__attribute__((thiscall)) *)(void *))(*(void ***)pwc)[0x78 / 4])(pwc) : NULL;
+        }
+        if (e->hp > 0 && !ndp_mounted(g_np[j].id)) {
+            /* an NPC taken over while it rests at a smart terrain point (sits, leans, smokes) stays in that state of its
+             * pawn graph: the order to end it came from its AI, which is paused here. startshooting is only taken in
+             * xIdle, so such a puppet aimed and never fired (0 bullets for 224 of the host's shots). When the host's NPC
+             * fights, ours leaves the point too: kill_stp -> xIdle */
+            static DWORD stpt[NPC_MAX];
+            static unsigned pulls0[NPC_MAX];
+            int shot = e->pulls != pulls0[j];
+            BYTE *sst = pawn_state_of(obj);
+            pulls0[j] = e->pulls;
+            if (sst && state_takes(sst, 0xB66604ADu) && now - stpt[j] > 1000) {
+                /* an NPC spawned here starts in "Inactive"; the order to leave it is its AI's too. All spawned puppets
+                 * (reinforcements) stood in it and none ever fired */
+                static unsigned alog;
+                BYTE *pw = ((void *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDE39C));
+                stpt[j] = now;
+                if (pw) pawn_state_event(pw, 0xB66604ADu);
+                if (alog++ < 60) logf_("stp: puppet %llu was inactive -> activate", g_np[j].id);
+            } else if (sst && *(unsigned *)sst == (unsigned)(g_base + 0xF481A4) && (shot || (e->ast >= 3 && e->ast <= 5)) && now - stpt[j] > 1000) {
+                static unsigned nlog;
+                BYTE *pw = ((void *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDE39C));
+                stpt[j] = now;
+                if (pw) pawn_state_event(pw, 0x0BF63BECu);
+                if (nlog++ < 60) logf_("stp: puppet %llu still rested at a smart terrain point, the host's fights (state %u%s) -> kill_stp", g_np[j].id, e->ast, shot ? ", shot" : "");
+            }
         }
         if (g_nmssync) mount_tick(g_np[j].id, g_np[j].lid ? g_np[j].lid : g_np[j].id, obj, now);
         { float ip[4]; np_pos(m + 4, g_npcinterp && npc_interp(j, now, ip) ? ip : e->pos); }
@@ -5055,13 +5189,18 @@ static void npc_join_tick(DWORD now)
             BYTE *me3 = entity_obj(g_net_id, &hd3);
             if (hd3) (*(int *)((BYTE *)hd3 + 8))--;
             if (!seen[j]) { seen[j] = 1; fired[j] = e->pulls; }
+            nbt_point(g_np[j].id, obj);
             if (g_npcfire && me3 && e->hp > 0 && !ndp_mounted(g_np[j].id)) {   /* gunners: the gun and mount_tick do it; stopshooting knocked them off */
                 float t[3], dx, dy, dz, h;
                 t[0] = *(float *)(me3 + 0x60); t[1] = *(float *)(me3 + 0x64); t[2] = *(float *)(me3 + 0x68) + 1.2f;
                 {
                     /* the host's impact point, when the host sent one near this puppet: shots then land where they did there */
                     float sx = e->shot[0] - *(float *)(obj + 0x60), sy = e->shot[1] - *(float *)(obj + 0x64);
-                    if ((e->shot[0] != 0 || e->shot[1] != 0) && sx * sx + sy * sy < 150.0f * 150.0f) { t[0] = e->shot[0]; t[1] = e->shot[1]; t[2] = e->shot[2]; }
+                    if ((e->shot[0] != 0 || e->shot[1] != 0) && sx * sx + sy * sy > 3.0f * 3.0f && sx * sx + sy * sy < 150.0f * 150.0f) { t[0] = e->shot[0]; t[1] = e->shot[1]; t[2] = e->shot[2]; }
+                    else if (e->shot[0] != 0 || e->shot[1] != 0) {
+                        /* it hit its own cover: aimed at that point the puppet looked at the floor. Level, the way it faces */
+                        t[0] = *(float *)(obj + 0x60) - 20.0f * sinf(g_np_yaw[j]); t[1] = *(float *)(obj + 0x64) + 20.0f * cosf(g_np_yaw[j]); t[2] = *(float *)(obj + 0x68) + 1.5f;
+                    }
                 }
                 dx = t[0] - *(float *)(obj + 0x60); dy = t[1] - *(float *)(obj + 0x64); dz = t[2] - (*(float *)(obj + 0x68) + 1.5f);
                 h = sqrtf(dx * dx + dy * dy);
@@ -5072,14 +5211,35 @@ static void npc_join_tick(DWORD now)
                     if (e->pulls != seen_p[j]) { seen_p[j] = e->pulls; pull_t[j] = now; }
                     if (now - pull_t[j] > 250) { if (e->pulls != fired[j]) g_npf_stale[j] += e->pulls - fired[j]; fired[j] = e->pulls; }
                 }
-                if (e->pulls != fired[j] && now - fire_t[j] >= 110) {
+                if (e->pulls != fired[j] && now - fire_t[j] >= 90) {
                     if (e->pulls - fired[j] > 2) fired[j] = e->pulls - 1;
                     fired[j]++; fire_t[j] = now; g_np_firet[j] = now;
                     if (h >= 80.0f) g_npf_skip[j][0]++; else if (!npc_layer0_ok(obj)) g_npf_skip[j][1]++; else if (ndp_mounted(g_np[j].id)) g_npf_skip[j][2]++; else g_npf_shown[j]++;
                     if (h < 80.0f && npc_layer0_ok(obj) && !ndp_mounted(g_np[j].id)) { static unsigned logged; static const float mo[3] = { 0, 0, 1.5f }; int q; /* fire block only, as the avatar's default (state) mode: NetPlayer hands it to the weapon; direct calls crashed */ *(int *)(m + 0x1A0) = -1; m[0x19C] = 1; *(unsigned *)(m + 0x218) = 0xFFFFFFFFu; *(unsigned *)(m + 0x21C) = 0xFFFFFFFFu; m[0x214] = 1; np_pos(m + 0x1A4, t); for (q = 0; q < 3; q++) np_q(m + 0x220 + 0x14 * q, mo[q], 3.0f); if (g_npcfirevar) npc_fire(obj, t); if (logged++ < 30) logf_("npcfire: puppet %llu fired (%u of %u) at (%.1f %.1f %.1f), host impact (%.1f %.1f %.1f)", g_np[j].id, fired[j], e->pulls, t[0], t[1], t[2], e->shot[0], e->shot[1], e->shot[2]); }
                 }
+                if (fire_t[j] == now) {
+                    /* research: shots asked for against bullets made, with the weapon's state */
+                    static unsigned sh[NPC_MAX], b0[NPC_MAX], lg[NPC_MAX];
+                    unsigned bn = nbt_count(g_np[j].id);
+                    if (bn != b0[j]) { b0[j] = bn; sh[j] = 0; }
+                    if ((++sh[j] == 4 || (sh[j] == 1 && bn)) && lg[j]++ < 8) {
+                        void *pw = ((np_getcomp_t)(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDE39C));
+                        void *iv = pw ? ((void *(__fastcall *)(void *))(g_base + 0x7E140))(pw) : NULL;
+                        BYTE *wc = iv ? ((BYTE *(__attribute__((thiscall)) *)(void *))(g_base + 0x127DA0))(iv) : NULL, *y = wc ? *(BYTE **)(wc + 0x24) : NULL;
+                        BYTE *bc = ((gcomp_t)(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDEAD4)), *bb = bc ? *(BYTE **)(bc + 0x2C) : NULL;
+                        BYTE *cs = pawn_state_of(obj);
+                        logf_("shotstate %llu %s: state vt %x, bullets %u, base %s, '%s', state %d %d %d %d %d %d, 5A %u, ammo %d, v58 %d", g_np[j].id, sh[j] == 4 ? "SILENT" : "ok", cs ? *(unsigned *)cs - (unsigned)g_base : 0, bn,
+                              bb && *(void ***)bb == g_nbt_vt ? "hooked" : "OTHER", g_np[j].wname, y ? *(int *)(y + 0x18) : -9, y ? *(int *)(y + 0x1C) : -9, y ? *(int *)(y + 0x20) : -9,
+                              y ? *(int *)(y + 0x24) : -9, y ? *(int *)(y + 0x28) : -9, y ? *(int *)(y + 0x2C) : -9, y ? y[0x5A] : 0,
+                              y && *(BYTE **)(y + 4) ? *(int *)(*(BYTE **)(y + 4) + 0xBC) : -9, (int)g_np[j].av[0x58]);
+                    }
+                }
                 if (fire_t[j] && now - fire_t[j] < 1500 && h < 80.0f) {
                     float yaw = atan2f(-dx, dy), pitch = atan2f(dz, h);
+                    if (fabsf(pitch) > 0.45f) {
+                        static DWORD sl;
+                        if (now - sl > 500) { sl = now; logf_("steep: puppet %llu aims %.0f deg, impact %.1f m away, %.1f m up, host pitch raw %d", g_np[j].id, pitch * 57.3f, h, dz, e->aim[2]); }
+                    }
                     np_q(m + 0xAC, pitch, 360.0f); np_q(m + 0xC0, yaw, 360.0f); np_q(m + 0xD4, pitch, 360.0f); np_q(m + 0xE8, yaw, 360.0f);
                 }
             }
@@ -5110,7 +5270,7 @@ static void npc_join_tick(DWORD now)
                 for (q = 0; q < g_np_n; q++) if (g_npf_shown[q] || g_npf_skip[q][0] || g_npf_skip[q][1] || g_npf_skip[q][2] || g_npf_stale[q]) {
                     char dg[260] = "";
                     if (g_npf_skip[q][1]) nms_diag(g_np[q].id, g_np[q].obj, dg, sizeof dg);
-                    logf_("npcfire stats %llu: shown %u, skipped far %u, layer0 %u, mounted %u, stale pulls %u%s%s", g_np[q].id, g_npf_shown[q], g_npf_skip[q][0], g_npf_skip[q][1], g_npf_skip[q][2], g_npf_stale[q], dg[0] ? "; " : "", dg);
+                    logf_("npcfire stats %llu: shown %u, bullets %u, skipped far %u, layer0 %u, mounted %u, stale pulls %u%s%s", g_np[q].id, g_npf_shown[q], npf_bul(q), g_npf_skip[q][0], g_npf_skip[q][1], g_npf_skip[q][2], g_npf_stale[q], dg[0] ? "; " : "", dg);
                     g_npf_shown[q] = g_npf_skip[q][0] = g_npf_skip[q][1] = g_npf_skip[q][2] = g_npf_stale[q] = 0;
                 }
             }
