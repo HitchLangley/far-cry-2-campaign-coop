@@ -388,8 +388,11 @@ static unsigned g_sig_deny[32], g_sig_allow[32] = {
     0x328D8D10u, 0x9D3BCA58u,      /* throw_grenade, throw_player: the avatar throws (its weapon sync gives empty hands) */
     0x33111508u, 0xC4A5E460u, 0x9F347422u,  /* open_door, open_door_to / out_of_weaponsafe: the door moves only with its
                                              * user's animation, so the avatar plays it (DOR1 gives it the door first) */
+    /* reload_now, reload_now_singlebullet, _cycle, _end, reload_abort: lost with the allow list (84e38d1), the avatar never
+     * reloaded. Only these: "reload" itself asks for a reload of the avatar's own magazine */
+    0xAF41179Bu, 0x3F456FDFu, 0x414979CBu, 0x4B4399E4u, 0x78D1783Du,
 };
-static int g_sig_ndeny, g_sig_nallow = 5;
+static int g_sig_ndeny, g_sig_nallow = 10;
 static void door_target_send(void);
 static int sig_listed(const unsigned *l, int n, unsigned h);
 static int patch_iat(HMODULE m)
@@ -6599,6 +6602,9 @@ static void veh_tick(DWORD now)
 #define SIG_N 8
 typedef struct { unsigned magic, seq, n, hash[SIG_N]; } SigPkt;   /* hash[i] has seq - n + 1 + i */
 static void *g_sig_orig;
+static volatile unsigned g_sig_dropped;
+static volatile int g_sig_inrx;      /* sig_rx is passing on the peer's signal */
+static volatile DWORD g_sig_rl_t;    /* the peer's last single-shell reload signal */
 static void *volatile g_sig_mydrv, *volatile g_sig_avdrv;
 static volatile LONG g_sig_w;
 static LONG g_sig_r;
@@ -6644,6 +6650,9 @@ static void __attribute__((thiscall)) sig_hook(void *drv, unsigned hash)
             for (j = 0; j < NPC_MAX; j++) if (g_np_drv[j] == drv) { g_npcsigdropped++; return; }
         }
     }
+    /* shells go in one by one at the peer's pace: the avatar's own magazine is often full, its weapon ended the reload after
+     * the first shell. Own orders count again when the peer has been silent for 2.5 s */
+    if (drv == g_sig_avdrv && !g_sig_inrx && (hash == 0x4B4399E4u || hash == 0x414979CBu) && g_sig_rl_t && GetTickCount() - g_sig_rl_t < 2500) { g_sig_dropped++; return; }
     ((void (__attribute__((thiscall)) *)(void *, unsigned))g_sig_orig)(drv, hash);
 }
 static void sig_install(void)
@@ -6687,8 +6696,12 @@ static void sig_rx(const SigPkt *k)
     for (i = 0; i < k->n; i++) {
         if (s0 + i <= g_sig_rx_seq) continue;
         g_sig_rx++;
-        if (g_siglog) logf_("sig: avatar <- %08x (seq %u)%s", k->hash[i], s0 + i, pw ? "" : ", no avatar");
+        if (g_siglog) logf_("sig: avatar <- %08x (seq %u)%s, own reload signals dropped %u", k->hash[i], s0 + i, pw ? "" : ", no avatar", g_sig_dropped);
+        if (k->hash[i] == 0x3F456FDFu || k->hash[i] == 0x414979CBu) g_sig_rl_t = GetTickCount() | 1;
+        else if (k->hash[i] == 0x4B4399E4u || k->hash[i] == 0x78D1783Du) g_sig_rl_t = 0;
+        g_sig_inrx = 1;
         if (pw) pawn_state_event(pw, k->hash[i]);
+        g_sig_inrx = 0;
     }
     g_sig_rx_seq = k->seq;
 }
@@ -6820,6 +6833,15 @@ static void sig_tick(DWORD now)
             if (*(BYTE **)((BYTE *)bc + 0x2C)) b = **(unsigned **)((BYTE *)bc + 0x2C) - (unsigned)g_base;
         }
         if (m != last_m || b != last_b) { logf_("sig: avatar beautifiers main vt D+%X base vt D+%X", m, b); last_m = m; last_b = b; }
+    }
+    if (g_siglog && g_av_id) {
+        static BYTE *ls;
+        static DWORD lt;
+        void *hd = NULL;
+        BYTE *obj = entity_obj(g_av_id, &hd), *st = obj ? pawn_state_of(obj) : NULL;
+        if (hd) (*(int *)((BYTE *)hd + 8))--;
+        if (st && st != ls) { logf_("sig: avatar state %p vt %x %s (the one before %lu ms)", st, *(unsigned *)st - (unsigned)g_base,
+            state_takes(st, 0x414979CBu) ? "shell begin" : state_takes(st, 0x4B4399E4u) ? "shell cycle" : state_takes(st, 0x121ADE93u) ? "takes startshooting" : state_takes(st, 0xAF41179Bu) ? "idle" : "other", (unsigned long)(now - lt)); ls = st; lt = now; }
     }
     {
         static DWORD pl_t;
