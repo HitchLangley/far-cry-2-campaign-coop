@@ -608,7 +608,9 @@ static unsigned g_coll_seen;
 static int g_colllog;                 /* colllog 0|1: log who builds collision stims near the avatar (research) */
 static float av_dist_me(void);
 static float npc_hp(BYTE *obj, float *hpmax);
+static unsigned long long g_hplock;  /* hplock <entity id>|0: health back to full every frame (a mortal player who does not die, for AI tests) */
 static int g_fpscap;                /* fpscap N: at most N frames a second (0 = off) */
+static int g_npcyaw;
 static int g_spinlog;
 static void spin_tick(DWORD now);
 static int g_acstream;               /* acstream 0|1: animcheck probe stream (ac_tick) */
@@ -1824,8 +1826,12 @@ static void native_cmd(const char *ln)
         g_npcfirevar = n; logf_("npcfirevar %d", n);
     } else if (sscanf(ln, "npcfire %d", &n) == 1) {
         g_npcfire = n; logf_("npcfire %d", n);
+    } else if (sscanf(ln, "hplock %llu", &id) == 1) {
+        g_hplock = id; logf_("hplock %llu", id);
     } else if (sscanf(ln, "fpscap %d", &n) == 1) {
         g_fpscap = n; logf_("fpscap %d", n);
+    } else if (sscanf(ln, "npcyaw %d", &n) == 1) {
+        g_npcyaw = n; logf_("npcyaw %d", n);
     } else if (sscanf(ln, "spinlog %d", &n) == 1) {
         g_spinlog = n; logf_("spinlog %d", n);
     } else if (sscanf(ln, "avai %d", &n) == 1) {
@@ -3475,24 +3481,60 @@ static int agent_list_walk(void (*cb)(unsigned long long id, BYTE *obj, BYTE *ag
     return n;
 }
 static int npc_hp_alive(BYTE *obj) { float mx = 0; return npc_hp(obj, &mx) > 0; }
-/* spinlog 0|1: share of NPC samples whose body turned over 60 degrees in 200 ms, every 5 s, with or without the network
+/* spinlog 0|1: full circles fighting NPCs turn on the spot, every 5 s, with or without the network
  * (a solo fight is the baseline for the spinning NPCs) */
 static int g_spinlog;
-static struct { unsigned long long id; float y; DWORD t; } g_spn[64];
-static unsigned g_spn_n, g_spn_s, g_spn_w, g_spn_ids;
+static struct { unsigned long long id; struct { float y, acc, ext, x0, y0; } c[3]; DWORD t; } g_spn[64];
+static unsigned g_spn_c[3], g_spn_ms, g_spn_who;
+/* one more sample of an angle: 1 = it closed a circle (360 degrees one way, turning back under 30 ignored, within 1 m) */
+static int spin_step(int f, int k, float y, float x, float z, int fresh)
+{
+    float d, *acc = &g_spn[f].c[k].acc, *ext = &g_spn[f].c[k].ext, dx = x - g_spn[f].c[k].x0, dz = z - g_spn[f].c[k].y0;
+    int r = 0, re = 0;
+    if (fresh || dx * dx + dz * dz > 1.0f) { *acc = *ext = 0; re = 1; }
+    else {
+        d = fmodf(y - g_spn[f].c[k].y + 540.0f, 360.0f); if (d < 0) d += 360.0f; d -= 180.0f;
+        *acc += d;
+        if (*acc * *ext >= 0 && fabsf(*acc) > fabsf(*ext)) *ext = *acc;
+        else if (fabsf(*acc - *ext) > 30.0f) { *acc = *ext = *acc - *ext; re = 1; }
+        if (fabsf(*acc) >= 360.0f) { r = 1; *acc = *ext = 0; re = 1; }
+    }
+    if (re) { g_spn[f].c[k].x0 = x; g_spn[f].c[k].y0 = z; }
+    g_spn[f].c[k].y = y;
+    return r;
+}
 static void spin_cb(unsigned long long id, BYTE *obj, BYTE *agent, void *ctx)
 {
+    typedef void *(__attribute__((thiscall)) *gcomp_t)(void *ent, void *key);
+    typedef void *(__fastcall *inv_t)(void *pawn);
+    typedef int (__attribute__((thiscall)) *iget_t)(void *inv);
+    typedef void *(__attribute__((thiscall)) *cur_t)(void *inv);
     DWORD now = *(DWORD *)ctx;
-    float y = atan2f(*(float *)(obj + 0x34), *(float *)(obj + 0x30)) * 57.29578f, d;
-    int i, f = -1, st = IsBadReadPtr(agent, 0x278) ? -1 : *(int *)(agent + 0x274);
+    float y = atan2f(*(float *)(obj + 0x34), *(float *)(obj + 0x30)) * 57.29578f, x = *(float *)(obj + 0x60), z = *(float *)(obj + 0x64), wy = 0, wb = 0;
+    int i, f = -1, fresh, have = 0, st = IsBadReadPtr(agent, 0x278) ? -1 : *(int *)(agent + 0x274);
+    void *pawn, *inv, *cur = NULL;
+    BYTE *wh, *wo;
     if (st < 2 || st > 5 || !npc_hp_alive(obj)) return;   /* fighting NPCs only */
     for (i = 0; i < 64; i++) { if (g_spn[i].id == id) { f = i; break; } if (f < 0 && now - g_spn[i].t > 3000) f = i; }
     if (f < 0) return;
-    if (g_spn[f].id == id && now - g_spn[f].t < 400) {
-        d = fabsf(fmodf(y - g_spn[f].y + 540.0f, 360.0f) - 180.0f);
-        g_spn_n++; if (d > 60.0f) g_spn_s++; if (d > 20.0f) g_spn_w++;
-    } else g_spn_ids++;
-    g_spn[f].id = id; g_spn[f].y = y; g_spn[f].t = now;
+    /* the weapon in its hands hangs on the drawn model: its own yaw and the direction to it show what is seen */
+    pawn = ((gcomp_t)(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDE39C));
+    if (pawn && (inv = ((inv_t)(g_base + 0x7E140))(pawn)) && ((iget_t)(g_base + 0x125F40))(inv) == 1) cur = ((cur_t)(g_base + 0x127DA0))(inv);
+    if (cur && (wh = *(BYTE **)((BYTE *)cur + 8)) && !IsBadReadPtr(wh, 0x10) && (wo = *(BYTE **)(wh + 0xC)) && !IsBadReadPtr(wo, 0x70)) {
+        wy = atan2f(*(float *)(wo + 0x34), *(float *)(wo + 0x30)) * 57.29578f;
+        wb = atan2f(*(float *)(wo + 0x64) - z, *(float *)(wo + 0x60) - x) * 57.29578f;
+        have = 1;
+    }
+    fresh = g_spn[f].id != id || now - g_spn[f].t > 300;
+    if (!fresh) { g_spn_ms += now - g_spn[f].t; g_spn_who |= 1u << (f & 31); }
+    g_spn_c[0] += spin_step(f, 0, y, x, z, fresh);
+    if (have) { g_spn_c[1] += spin_step(f, 1, wy, x, z, fresh); g_spn_c[2] += spin_step(f, 2, wb, x, z, fresh); }
+    {
+        static unsigned long long one;
+        static unsigned nl;
+        if (have && (!one || one == id) && nl < 150) { one = id; nl++; logf_("spinlog one %llu: body %.0f weapon %.0f bearing %.0f (%.2f m)", id, y, wy, wb, sqrtf((*(float *)(wo + 0x60) - x) * (*(float *)(wo + 0x60) - x) + (*(float *)(wo + 0x64) - z) * (*(float *)(wo + 0x64) - z))); }
+    }
+    g_spn[f].id = id; g_spn[f].t = now;
 }
 static void spin_tick(DWORD now)
 {
@@ -3510,13 +3552,22 @@ static void spin_tick(DWORD now)
         prev = q; now = GetTickCount();
     }
     calls++;
-    if (!g_spinlog || now - last < 200) return;
+    if (g_hplock) {
+        typedef void *(__attribute__((thiscall)) *gcomp_t)(void *ent, void *key);
+        void *hd = NULL;
+        BYTE *o = entity_obj(g_hplock, &hd), *cc, *hc;
+        if (hd) (*(int *)((BYTE *)hd + 8))--;
+        cc = o ? ((gcomp_t)(g_base + 0x4E2CC0))(o, (void *)(g_base + 0xFDF9A8)) : NULL;
+        if (cc && !IsBadReadPtr(cc + 0x44, 4) && (hc = *(BYTE **)(cc + 0x44)) && !IsBadWritePtr(hc + 0x10, 8)) *(float *)(hc + 0x10) = *(float *)(hc + 0x14);
+    }
+    if (!g_spinlog || now - last < 15) return;
     last = now;
     agent_list_walk(spin_cb, &now);
     if (now - lastlog >= 5000) {
         lastlog = now;
-        logf_("spinlog: %u of %u samples over 60 deg in 200 ms (%.1f%%), %.1f%% over 20; new fighters %u; %u calls/s", g_spn_s, g_spn_n, g_spn_n ? 100.0f * g_spn_s / g_spn_n : 0.0f, g_spn_n ? 100.0f * g_spn_w / g_spn_n : 0.0f, g_spn_ids, calls / 5);
-        calls = 0; g_spn_n = g_spn_s = g_spn_w = g_spn_ids = 0;
+        logf_("spinlog: circles on the spot: body %u, weapon %u, weapon bearing %u; body %.1f per NPC-minute (%.0f NPC-s, %d NPCs); %u calls/s", g_spn_c[0], g_spn_c[1], g_spn_c[2], g_spn_ms ? 60000.0f * g_spn_c[0] / g_spn_ms : 0.0f,
+              g_spn_ms / 1000.0f, __builtin_popcount(g_spn_who), calls / 5);
+        g_spn_c[0] = g_spn_c[1] = g_spn_c[2] = g_spn_ms = g_spn_who = 0; calls = 0;
     }
 }
 static void agent_count_cb(unsigned long long id, BYTE *obj, BYTE *agent, void *ctx) { (void)id; (void)obj; (void)agent; (*(int *)ctx)++; }
@@ -3602,7 +3653,8 @@ static void npc_host_cb(unsigned long long id, BYTE *obj, BYTE *agent, void *ctx
     if (g_nb_n >= NPC_MAX || id == g_net_id || id == g_av_id || (ax * ax + ay * ay > r2 && bx * bx + by * by > r2) || npc_has_netcomp(obj)) return;
     for (i = 0; i < g_nb_n; i++) if (g_nb[i].id == id) return;
     for (i = 0; i < g_nx_n; i++) if (g_nx[i] == id) return;
-    {
+    for (i = 0; i < g_nh_n && g_nh[i].id != id; i++) ;
+    if (i == g_nh_n) {   /* new to the list: look at its name once */
         /* each player keeps their own buddies (rescue): buddies are not synced */
         char code[96], name[96];
         snprintf(code, sizeof code, "__out = tostring(GetEntityName('%llu'))", id);
@@ -4040,8 +4092,10 @@ static void npc_host_tick(DWORD now)
     }
     if (g_npc_role != 1 || g_ns == INVALID_SOCKET || !player_ready(g_net_id)) return;
     /* re-pick the NPCs near us or the avatar: a pass every 15 s, 16 MB of memory per frame (a full pass at once was a
-     * ~280 ms hitch); the finished list keeps the mementos and counters of the NPCs that stay */
-    if (!hs.busy && (!last_scan || now - last_scan > 15000)) {
+     * ~280 ms hitch); the finished list keeps the mementos and counters of the NPCs that stay. The game's own agent list
+     * is cheap to walk, so with it a pass runs every second: reinforcements showed up on the joiner up to 15 s late,
+     * 8 m away in plain sight (2027-01-01) */
+    if (!hs.busy && (!last_scan || now - last_scan > (g_agentlist ? 1000u : 15000u))) {
         void *hd = NULL;
         BYTE *me = entity_obj(g_net_id, &hd), *av;
         if (hd) { (*(int *)((BYTE *)hd + 8))--; hd = NULL; }
@@ -4524,6 +4578,42 @@ static void npc_face(int j, BYTE *obj)
     r[8] = 0; r[9] = 0; r[10] = 1;
 }
 /* after the puppet's update: on the host's path (not dead: a ragdoll is its own; not at a gun or in a vehicle: the seat places it) */
+/* npcyaw 1 (default): the game's own NPCs turn full circles on the spot in town fights (0.4 s each; also with one copy, no
+ * sync and the original files, spinlog), which the joiner saw as bots spinning. A standing puppet waits while the host's
+ * newest states, 300 ms ahead of what is shown, still whirl, then turns the short way; a circle is never completed. */
+static int g_npcyaw = 1;
+static float npc_yaw_wrap(float d) { while (d > 3.14159265f) d -= 6.2831853f; while (d < -3.14159265f) d += 6.2831853f; return d; }
+static float npc_yaw_calm(int j, DWORD now, float want, int shooting)
+{
+    static float shown[NPC_MAX], acc[NPC_MAX];
+    static DWORD at[NPC_MAX], calm[NPC_MAX], held[NPC_MAX];
+    static unsigned long long who[NPC_MAX];
+    unsigned n = g_np_sn[j];
+    float d, mx, dt = (float)(now - at[j]) * 0.001f;
+    int whirl = 0, stand = 0;
+    if (who[j] != g_np[j].id || dt > 1.0f || n < 3) { who[j] = g_np[j].id; at[j] = now; acc[j] = 0; return shown[j] = want; }
+    at[j] = now;
+    {
+        const NpSample *a = &g_np_s[j][(n - 1) & 7], *b = &g_np_s[j][(n - 2) & 7], *c = &g_np_s[j][(n - 3) & 7];
+        float dx = a->p[0] - c->p[0], dy = a->p[1] - c->p[1];
+        stand = dx * dx + dy * dy < 0.15f * 0.15f;
+        whirl = fabsf(npc_yaw_wrap(a->y - b->y)) > 0.7f;   /* 40 degrees in a packet: not where it will end */
+    }
+    d = npc_yaw_wrap(want - shown[j]);
+    if (fabsf(d) < 0.1f) { if (!calm[j]) calm[j] = now | 1; if (now - calm[j] > 400) acc[j] = 0; } else calm[j] = 0;
+    if (!stand) acc[j] = 0;
+    else if (!shooting && whirl) return shown[j];
+    mx = (stand ? 7.0f : 12.0f) * dt;   /* 400 / 690 degrees a second */
+    if (d > mx) d = mx; else if (d < -mx) d = -mx;
+    if (stand && !shooting && fabsf(acc[j] + d) > 4.7f) {   /* 270 degrees one way without a rest: rest 0.8 s */
+        if (!held[j]) held[j] = now | 1;
+        if (now - held[j] < 800) return shown[j];
+        acc[j] = 0;
+    }
+    held[j] = 0;
+    acc[j] += d;
+    return shown[j] = npc_yaw_wrap(shown[j] + d);
+}
 static void npc_place(int j, BYTE *obj, DWORD now)
 {
     static float last[NPC_MAX][3];
@@ -4547,13 +4637,17 @@ static void npc_place(int j, BYTE *obj, DWORD now)
         ((void (__attribute__((thiscall)) *)(void *, float, float, float))(g_base + 0x4E01B0))(obj, p[0], p[1], p[2]);
     /* the body's yaw is the host's too, standing or walking: on its own a puppet takes it from a velocity of almost 0 or the
      * aim, and spun on the spot in fights. Rows as in npc_face */
-    if (g_np_firet[j] && now - g_np_firet[j] < 1500) {
-        /* shooting: the host's yaw flips by up to 175 degrees every packet then (seen standing, 165 jumps in 90 s), which spun the
-         * puppet; face the target (our player) instead. Forward = yaw + 90 degrees (as in npc_face) */
-        void *hd4 = NULL;
-        BYTE *me4 = entity_obj(g_net_id, &hd4);
-        if (hd4) (*(int *)((BYTE *)hd4 + 8))--;
-        if (me4) p[3] = atan2f(*(float *)(me4 + 0x64) - p[1], *(float *)(me4 + 0x60) - p[0]) - 1.5707963f;
+    {
+        int shooting = 0;
+        if (g_np_firet[j] && now - g_np_firet[j] < 1500) {
+            /* shooting: the host's yaw flips by up to 175 degrees every packet then (seen standing, 165 jumps in 90 s), so
+             * face where its bullets go. It used to face our player whoever the target was: puppets fighting the host
+             * aimed at us without a shot (owner, 2027-01-01). Forward = yaw + 90 degrees (as in npc_face) */
+            const float *s = g_np[j].e.shot;
+            float sx = s[0] - p[0], sy = s[1] - p[1], q = sx * sx + sy * sy;
+            if ((s[0] != 0 || s[1] != 0) && q > 1.0f && q < 150.0f * 150.0f) { p[3] = atan2f(sy, sx) - 1.5707963f; shooting = 1; }
+        }
+        if (g_npcyaw) p[3] = npc_yaw_calm(j, now, p[3], shooting);
     }
     if (!IsBadWritePtr(r, 0x30)) {
         r[0] = cosf(p[3]); r[1] = sinf(p[3]); r[2] = 0;
