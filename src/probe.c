@@ -373,7 +373,7 @@ static int g_npcz = 1;              /* npcz 0|1: puppet height pulled to the hos
 static DWORD g_npcz_log;
 static unsigned g_npcz_snaps;
 static DWORD g_npcz_t[64];
-static int g_mountprof;
+static int g_mountprof, g_mountstate;
 static unsigned g_ndp_tx, g_ndp_rx, g_ndp_add, g_ndp_del;
 static int g_nsgsync;               /* nsgsync 0|1 (defined with the NPC behaviour signals) */
 static int g_plyfind;                /* plyfind 1: the player lookup answers a fake player for the avatar */
@@ -1829,6 +1829,8 @@ static void native_cmd(const char *ln)
     } else if (sscanf(ln, "nmssync %d", &n) == 1) {
         g_nmssync = n; logf_("nmssync %d (sent %u, got %u, set %u, guard skips %ld; ndp sent %u, got %u, added %u, removed %u)", n, g_nms_tx, g_nms_rx,
               g_nms_set, g_ms_skips, g_ndp_tx, g_ndp_rx, g_ndp_add, g_ndp_del);
+    } else if (sscanf(ln, "mountstate %d", &n) == 1) {
+        g_mountstate = n; logf_("mountstate %d", n);
     } else if (sscanf(ln, "mountprof %d", &n) == 1) {
         g_mountprof = n; logf_("mountprof %d", n);
     } else if (sscanf(ln, "npcsigdrop %d", &n) == 1) {
@@ -3845,7 +3847,7 @@ static int *bb_int(BYTE *obj, unsigned key)
 }
 static unsigned g_ndp_tx, g_ndp_rx, g_ndp_add, g_ndp_del, g_ndp_bb;
 static struct { unsigned long long id, mount; unsigned n, ids[NDP_MAX]; int bb[5]; DWORD sent; } g_ndp_h[128];
-static struct { unsigned long long id, mount, mounted; unsigned n, ids[NDP_MAX], na, added[NDP_MAX], bbok; int bb[5], mtries; DWORD gone[NDP_MAX], since, mt; int ok; } g_ndp_j[128];
+static struct { unsigned long long id, mount, mounted; unsigned n, ids[NDP_MAX], na, added[NDP_MAX], bbok; int bb[5], mtries, leaving; DWORD gone[NDP_MAX], since, mt, since_mg, lt; int ok; } g_ndp_j[128];
 /* mounted guns: an NPC at a stationary gun is attached to it by FUN_100c76b0(CMountedWeapon comp (key FDE92C), pawn
  * comp) ("MountedWeapon - Attach": attaches the pawn entity to the gun, makes the gun its weapon, blackboard 9BB56DBB =
  * the gun's id); FUN_100c76c0 lets it go. The host's AI does it from a GO state (CE4580); a puppet only played the
@@ -3881,6 +3883,13 @@ static void mount_diag(const char *tag, unsigned long long id, BYTE *obj, unsign
     mw = ((void *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(go, (void *)(g_base + 0xFDE92C));
     vt = main_beaut_vt(obj, &bc);
     a = (float *)obj; b = (float *)go;
+    {
+        BYTE *pw = ((BYTE *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDE39C)), *in = pw ? *(BYTE **)(pw + 0x10) + 0x140 : NULL;
+        if (in && !IsBadReadPtr(in, 0x60)) {
+            float *f = (float *)in;
+            logf_("mountaim %s %llu: in2c (%.3f %.3f %.3f) in38 (%.3f %.3f %.3f) in44 (%.3f %.3f %.3f)", tag, id, f[11], f[12], f[13], f[14], f[15], f[16], f[17], f[18], f[19]);
+        }
+    }
     logf_("mountd %s %llu: pawn (%.2f %.2f %.2f) dir (%.2f %.2f) | gun %llu (%.2f %.2f %.2f) dir (%.2f %.2f) | main vt %x base vt %x | gun user %llx", tag, id,
           a[0x60 / 4], a[0x64 / 4], a[0x68 / 4], a[0x30 / 4], a[0x34 / 4], gun, b[0x60 / 4], b[0x64 / 4], b[0x68 / 4], b[0x30 / 4], b[0x34 / 4], vt,
           bc && *(void **)(bc + 0x2C) && !IsBadReadPtr(*(void **)(bc + 0x2C), 4) ? **(unsigned **)(bc + 0x2C) - (unsigned)g_base : 0,
@@ -3888,6 +3897,7 @@ static void mount_diag(const char *tag, unsigned long long id, BYTE *obj, unsign
 }
 static int g_mountprof = 1;   /* mountprof 0|1: the puppet at a gun gets the mountedweapon beautifier profile */
 static void mf_install(BYTE *bc);
+static void mount_prof(BYTE *obj, int on);
 static void mount_call(unsigned long long gun, BYTE *obj, int on)
 {
     typedef void *(__attribute__((thiscall)) *gcomp_t)(void *ent, void *key);
@@ -3899,6 +3909,11 @@ static void mount_call(unsigned long long gun, BYTE *obj, int on)
         logf_("mount: gun %llu or pawn not found", gun); return;
     }
     ((use_t)(g_base + (on ? 0xC76B0 : 0xC76C0)))(mw, pc);
+    mount_prof(obj, on);
+}
+/* the puppet's beautifiers for the gun (on) or for walking about */
+static void mount_prof(BYTE *obj, int on)
+{
     {
         /* the host's gunner is posed by the mountedweapon beautifier (profile CE7A971C); the puppet kept the
          * third-person one and stood ~0.5 m off the gun. Back to standard (10F7D787) when it lets go. */
@@ -3962,23 +3977,144 @@ static void ndp_rx(const NpcDepPkt *k)
 /* joiner, every pass for every puppet (not from the third-person beautifier's update: at a gun the main beautifier is
  * another class, dep_apply and the rest stop running there and the puppet never left the gun): the host NPC's gun,
  * attach (2 s apart, 3 tries per gun), let go when the host's lets go, then ask for the host's layers again */
-static void mount_tick(unsigned long long id, unsigned long long lid, BYTE *obj, DWORD now)
+/* Through the game's own states (mountstate 1): blackboard F6C2DF9D = the gun, force_use_mounted_weapon from xIdle ->
+ * GetInMountedWeapon -> AttachToMounted (the engine attaches) -> UsingMountedWeapon, the only state that takes
+ * startshooting at a gun. Attached directly (C76B0) a puppet stood at the gun in xIdle and never fired. The direct way stays
+ * as the fallback; both at once leave the puppet without a weapon. */
+#define MOUNT_TGT_KEY 0xF6C2DF9Du
+#define SIG_USE_MG 0xE1029788u
+#define SIG_LEAVE_MG 0xE8855A99u
+static int g_mountstate = 1;
+static void mount_tick(unsigned long long id, unsigned long long lid, BYTE *obj, DWORD now, int alive)
 {
     int i, l;
+    BYTE *st, *pw;
     for (i = 0; i < 128 && g_ndp_j[i].id != id; i++) ;
     if (i == 128 || !g_ndp_j[i].ok) return;
     if (g_ndp_j[i].mounted) mount_diag("puppet", id, obj, g_ndp_j[i].mounted, now);
+    st = pawn_state_of(obj);
+    pw = ((void *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDE39C));
     if (g_ndp_j[i].mounted && g_ndp_j[i].mounted != g_ndp_j[i].mount) {
-        logf_("mount: puppet %llu leaves gun %llu", id, g_ndp_j[i].mounted);
-        mount_call(g_ndp_j[i].mounted, obj, 0); g_ndp_j[i].mounted = 0;
+        int off = pawn_bb_u64(lid, MOUNT_BB_KEY) != g_ndp_j[i].mounted;
+        if (!off && alive && pw && g_mountstate) {
+            if (!g_ndp_j[i].leaving) { g_ndp_j[i].leaving = 1; g_ndp_j[i].mt = now; }
+            if (now - g_ndp_j[i].mt < 2500) {
+                if (g_ndp_j[i].leaving == 2 && now - g_ndp_j[i].lt < 400) return;
+                if (state_takes(st, SIG_LEAVE_MG)) {
+                    if (state_takes(st, 0x45009466u)) pawn_state_event(pw, 0x45009466u);   /* still firing: stopshooting first */
+                    pawn_state_event(pw, SIG_LEAVE_MG);
+                    g_ndp_j[i].leaving = 2; g_ndp_j[i].lt = now;
+                    return;
+                }
+                if (g_ndp_j[i].leaving == 2) return;   /* on its way out */
+            }
+        }
+        logf_("mount: puppet %llu leaves gun %llu (%s)", id, g_ndp_j[i].mounted, off ? "by its states" : "directly");
+        if (off) mount_prof(obj, 0); else mount_call(g_ndp_j[i].mounted, obj, 0);
+        pawn_bb_set_u64(lid, MOUNT_TGT_KEY, ~0ULL);   /* or xIdle would use the gun again */
+        g_ndp_j[i].mounted = 0; g_ndp_j[i].leaving = 0; g_ndp_j[i].mtries = 0;
         for (i = 0; i < 128; i++) if (g_nms_j[i].id == id) for (l = 0; l < 3; l++) g_nms_j[i].done[l] = 0x7FFFFFFF;
         return;
     }
-    if (g_ndp_j[i].mount != ~0ULL && !g_ndp_j[i].mounted && g_ndp_j[i].mtries < 3 && now - g_ndp_j[i].mt > 2000) {
-        g_ndp_j[i].mt = now; g_ndp_j[i].mtries++;
+    g_ndp_j[i].leaving = 0;
+    if (g_ndp_j[i].mount == ~0ULL || g_ndp_j[i].mounted || !alive) return;
+    if (pawn_bb_u64(lid, MOUNT_BB_KEY) == g_ndp_j[i].mount) {
+        g_ndp_j[i].mounted = g_ndp_j[i].mount;
+        logf_("mount: puppet %llu is at gun %llu after %lu ms, state vt %x", id, g_ndp_j[i].mount, (unsigned long)(now - g_ndp_j[i].mt), st ? *(unsigned *)st - (unsigned)g_base : 0);
+        return;
+    }
+    if (g_ndp_j[i].mtries >= 5) return;
+    if (g_mountstate && pw && g_ndp_j[i].mtries < 3) {
+        if (g_ndp_j[i].mtries && now - g_ndp_j[i].mt < 4000) return;
+        if (state_takes(st, SIG_USE_MG)) {
+            g_ndp_j[i].mt = now; g_ndp_j[i].mtries++; g_ndp_j[i].since_mg = 0;
+            pawn_bb_set_u64(lid, MOUNT_TGT_KEY, g_ndp_j[i].mount);
+            pawn_state_event(pw, SIG_USE_MG);
+            logf_("mount: puppet %llu told to use gun %llu (try %d)", id, g_ndp_j[i].mount, g_ndp_j[i].mtries);
+            return;
+        }
+        /* resting or not activated yet: first back to xIdle */
+        if (st && now - g_ndp_j[i].mt > 1000) {
+            unsigned s = state_takes(st, 0xB66604ADu) ? 0xB66604ADu : *(unsigned *)st == (unsigned)(g_base + 0xF481A4) ? 0x0BF63BECu : 0;
+            static unsigned nl;
+            g_ndp_j[i].mt = now;
+            if (s) pawn_state_event(pw, s);
+            if (nl++ < 60) logf_("mount: puppet %llu cannot use the gun yet, state vt %x, signal %08x", id, *(unsigned *)st - (unsigned)g_base, s);
+        }
+        if (!g_ndp_j[i].since_mg) g_ndp_j[i].since_mg = now;
+        if (now - g_ndp_j[i].since_mg < 8000) return;
+        g_ndp_j[i].mtries = 3; g_ndp_j[i].mt = now - 4001;
+    }
+    if (now - g_ndp_j[i].mt > (g_mountstate ? 4000u : 2000u)) {
+        g_ndp_j[i].mt = now; g_ndp_j[i].mtries++; g_ndp_j[i].since_mg = 0;
         mount_call(g_ndp_j[i].mount, obj, 1);
-        logf_("mount: puppet %llu takes gun %llu (try %d): blackboard now %llx", id, g_ndp_j[i].mount, g_ndp_j[i].mtries, pawn_bb_u64(lid, MOUNT_BB_KEY));
+        logf_("mount: puppet %llu takes gun %llu directly (try %d): blackboard now %llx", id, g_ndp_j[i].mount, g_ndp_j[i].mtries, pawn_bb_u64(lid, MOUNT_BB_KEY));
         if (pawn_bb_u64(lid, MOUNT_BB_KEY) == g_ndp_j[i].mount) g_ndp_j[i].mounted = g_ndp_j[i].mount;
+    }
+}
+/* joiner: a gunner fires while the host's does. The gun loops by itself from startshooting to stopshooting; both only go to a
+ * state that takes them (in xIdle stopshooting once knocked gunners off) */
+static void mount_fire(int j, BYTE *obj, unsigned pulls, const float *shot, DWORD now)
+{
+    static unsigned seen[NPC_MAX], b0[NPC_MAX], h0[NPC_MAX];
+    static DWORD pt[NPC_MAX], lt[NPC_MAX];
+    static unsigned long long who[NPC_MAX];
+    static unsigned bl[NPC_MAX], own[NPC_MAX];
+    BYTE *st, *pw;
+    float *ip = nbt_point(g_np[j].id, obj);
+    if (ip && nbt_count(g_np[j].id) != bl[j]) {
+        float ox = ip[0] - *(float *)(obj + 0x60), oy = ip[1] - *(float *)(obj + 0x64);
+        bl[j] = nbt_count(g_np[j].id);
+        if (ox * ox + oy * oy < 9.0f) own[j]++;
+    }
+    if (who[j] != g_np[j].id) { who[j] = g_np[j].id; seen[j] = h0[j] = pulls; b0[j] = bl[j] = nbt_count(g_np[j].id); pt[j] = 0; lt[j] = now; own[j] = 0; }
+    if (pulls != seen[j]) { seen[j] = pulls; pt[j] = now; }
+    st = pawn_state_of(obj);
+    pw = ((void *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDE39C));
+    if (!st || !pw) return;
+    if (g_np[j].e.pad & 2) {
+        static float gp[NPC_MAX], gy[NPC_MAX];
+        static DWORD gt[NPC_MAX];
+        float wp = g_np[j].e.aim[1] * 0.001f, wy = g_np[j].e.aim[3] * 0.001f, k = now - gt[j] > 500 ? 1.0f : (now - gt[j]) * 0.012f;
+        BYTE *m = g_np[j].mem, *pd = *(BYTE **)(pw + 0x10);
+        if (k > 1.0f) k = 1.0f;
+        gt[j] = now;
+        gp[j] += (wp - gp[j]) * k; gy[j] = remainderf(gy[j] + remainderf(wy - gy[j], 6.2831853f) * k, 6.2831853f);   /* 5 packets a second */
+        if (m) { np_q(m + 0xAC, gp[j], 360.0f); np_q(m + 0xC0, gy[j], 360.0f); np_q(m + 0xD4, gp[j], 360.0f); np_q(m + 0xE8, gy[j], 360.0f); }
+        if (pd) { *(float *)(pd + 0x178) = gp[j]; *(float *)(pd + 0x17C) = 0; *(float *)(pd + 0x180) = gy[j]; }
+    }
+    if (pt[j] && now - pt[j] < 260 && g_np[j].mem) {
+        /* where the bullets land: without this block (NetPlayer hands it to the weapon, FUN_1012f130) the fire state loops
+         * and no bullet is made */
+        float mo[3], ml;
+        BYTE *m = g_np[j].mem;
+        float tp[3];
+        int q;
+        float sx = shot[0] - *(float *)(obj + 0x60), sy = shot[1] - *(float *)(obj + 0x64);
+        if ((shot[0] != 0 || shot[1] != 0) && sx * sx + sy * sy > 3.0f * 3.0f) memcpy(tp, shot, sizeof tp);
+        else {
+            float y = g_np[j].e.aim[3] * 0.001f;
+            tp[0] = *(float *)(obj + 0x60) - 40.0f * sinf(y); tp[1] = *(float *)(obj + 0x64) + 40.0f * cosf(y); tp[2] = *(float *)(obj + 0x68) + 1.35f;
+        }
+        /* the muzzle, 2 m ahead of the pawn: from its chest the bullets hit the gun 1 m in front of it (622 of 633) */
+        mo[0] = tp[0] - *(float *)(obj + 0x60); mo[1] = tp[1] - *(float *)(obj + 0x64); mo[2] = tp[2] - *(float *)(obj + 0x68) - 1.35f;
+        ml = sqrtf(mo[0] * mo[0] + mo[1] * mo[1] + mo[2] * mo[2]);
+        for (q = 0; q < 3; q++) mo[q] *= ml > 0.1f ? (ml > 4.0f ? 2.0f : ml * 0.5f) / ml : 0;
+        mo[2] += 1.35f;
+        *(int *)(m + 0x1A0) = -1; m[0x19C] = 1;
+        *(unsigned *)(m + 0x218) = 0xFFFFFFFFu; *(unsigned *)(m + 0x21C) = 0xFFFFFFFFu; m[0x214] = 1;
+        np_pos(m + 0x1A4, tp);
+        for (q = 0; q < 3; q++) np_q(m + 0x220 + 0x14 * q, mo[q], 3.0f);
+    }
+    /* not ahead of the host: the gun loops faster than the packets can stop it */
+    if (pt[j] && now - pt[j] < 260 && (int)(nbt_count(g_np[j].id) - b0[j]) < (int)(pulls - h0[j]) + 1) { if (state_takes(st, SIG_LEAVE_MG) && state_takes(st, 0x121ADE93u)) pawn_state_event(pw, 0x121ADE93u); }
+    else if (state_takes(st, SIG_LEAVE_MG) && state_takes(st, 0x45009466u)) pawn_state_event(pw, 0x45009466u);
+    if (now - lt[j] > 5000) {
+        unsigned bn = nbt_count(g_np[j].id);
+        if (pulls != h0[j] || bn != b0[j])
+            logf_("gunner %llu: host %u bullets, ours %u in %lu ms; state vt %x, weapon '%s', %u within 3 m, impact (%.1f %.1f %.1f), host's (%.1f %.1f %.1f)", g_np[j].id, pulls - h0[j], bn - b0[j], (unsigned long)(now - lt[j]),
+                  *(unsigned *)st - (unsigned)g_base, g_np[j].wname, own[j], ip ? ip[0] : 0, ip ? ip[1] : 0, ip ? ip[2] : 0, shot[0], shot[1], shot[2]);
+        h0[j] = pulls; b0[j] = bn; lt[j] = now; own[j] = 0;
     }
 }
 /* joiner: make the puppet's container hold the host's movements; 1 = all of them loaded (or no list / given up) */
@@ -4216,7 +4352,13 @@ static void npc_host_tick(DWORD now)
          * NPC looks, walking that is not where its body points (puppets walked up to 100 degrees off) */
         e->aim[0] = (int)(atan2f(*(float *)(obj + 0x34), *(float *)(obj + 0x30)) * 1000.0f);
         e->s104 = m[0x104]; e->s11c = m[0x11C]; e->s110 = m[0x110];
-        { BYTE *pd = *(BYTE **)((BYTE *)pawn + 0x10); e->pad = pd ? pd[0x2D0 + 4] & 1 : 0; }
+        { BYTE *pd = *(BYTE **)((BYTE *)pawn + 0x10); e->pad = pd ? pd[0x2D0 + 4] & 1 : 0;
+          /* at a mounted gun (pad bit 1): the gun's own aim, pawn input +0x38 (pitch) / +0x40 (yaw), in milliradians. The
+           * encoded angles pointed the puppet's gun backwards */
+          if (pd && main_beaut_vt(obj, NULL) == 0xE16CD8) {
+              e->pad |= 2;
+              e->aim[1] = (int)(remainderf(*(float *)(pd + 0x178), 6.2831853f) * 1000.0f); e->aim[3] = (int)(remainderf(*(float *)(pd + 0x180), 6.2831853f) * 1000.0f);
+          } }
         if (e->s104 && !g_nh[i].lastfire) g_nh[i].fires++;
         g_nh[i].lastfire = e->s104;
         e->hp = npc_hp(obj, &e->hpmax);
@@ -5137,7 +5279,7 @@ static void npc_join_tick(DWORD now)
                 if (nlog++ < 60) logf_("stp: puppet %llu still rested at a smart terrain point, the host's fights (state %u%s) -> kill_stp", g_np[j].id, e->ast, shot ? ", shot" : "");
             }
         }
-        if (g_nmssync) mount_tick(g_np[j].id, g_np[j].lid ? g_np[j].lid : g_np[j].id, obj, now);
+        if (g_nmssync) mount_tick(g_np[j].id, g_np[j].lid ? g_np[j].lid : g_np[j].id, obj, now, e->hp > 0);
         { float ip[4]; np_pos(m + 4, g_npcinterp && npc_interp(j, now, ip) ? ip : e->pos); }
         if (g_almsync && e->ast <= 10 && g_np[j].agent && !IsBadReadPtr(g_np[j].agent + 0x274, 8)) {
             *(int *)(g_np[j].agent + 0x274) = e->ast;
@@ -5177,7 +5319,8 @@ static void npc_join_tick(DWORD now)
                 }
             }
         }
-        { static const int aimf[4] = { 0xAC, 0xC0, 0xD4, 0xE8 }; for (k = 0; k < 4; k++) { *(int *)(m + aimf[k] + 8) = k ? e->aim[k] : 0; m[aimf[k] + 4] = 1; } }
+        { static const int aimf[4] = { 0xAC, 0xC0, 0xD4, 0xE8 }; for (k = 0; k < 4; k++) { *(int *)(m + aimf[k] + 8) = k && !(e->pad & 2) ? e->aim[k] : 0; m[aimf[k] + 4] = 1; } }
+        if (g_npcfire && g_mountstate && e->hp > 0 && ndp_mounted(g_np[j].id)) mount_fire(j, obj, e->pulls, e->shot, now);
         /* the look and body yaw go with the yaw it is shown with: the host's own whirled on in the torso */
         if (g_npcyaw && g_np_yawt[j] && now - g_np_yawt[j] < 500) { np_q(m + 0xC0, g_np_yaw[j], 360.0f); np_q(m + 0xE8, g_np_yaw[j], 360.0f); }
         {
