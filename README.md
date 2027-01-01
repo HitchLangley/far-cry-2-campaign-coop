@@ -22,7 +22,7 @@ over Steam. The newest work (enemies, NPC fights) has not been run on two PCs ye
 | Area | State |
 |---|---|
 | Joining | Works (two PCs): Story Mode > Cooperative menu row, Steam friend lobby, Steam "Join Game"; the joiner loads the host's save; reload together |
-| Partner avatar | Works: walking and running animations, heading, weapons with switch animations, shots, grenade throw, doors, map and GPS in the hand |
+| Partner avatar | Works: walking and running animations, heading, weapons with switch animations, shots, reloading, grenade throw, malaria pills, doors, map and GPS in the hand. Syringe and malaria attack are not shown |
 | Player hits | Works: a hit on the other player's avatar damages that player |
 | Vehicles | Works on one PC: both players in one car, seats with animations |
 | Time of day | Synced from the host |
@@ -58,6 +58,7 @@ between two PCs on different networks over Steam.
 - **Shots and hits**: the avatar fires where the other player fired, and a hit on the avatar damages that player.
   Two PCs.
 - **Grenade throws and doors** play on the avatar; a door opens for both. One PC.
+- **Reloading** (magazines and shell by shell) **and malaria pills** play on the avatar. One PC.
 - **The other player's arrow on the map**: the host's arrow is green, the joiner's yellow (a new map icon built from
   the game's own arrow). Two PCs.
 - **Vehicles**: a car driven by one player moves for the other; the avatar gets in, drives and gets out with the
@@ -66,7 +67,8 @@ between two PCs on different networks over Steam.
 ### The world and NPCs
 - **Time of day** follows the host.
 - **One world of NPCs**: the host's AI runs every NPC; the joiner shows them as puppets that walk the host's path,
-  play the same idle actions (sitting on boxes, smoking, phone calls) and man the same mounted guns. The joiner's own
+  play the same idle actions (sitting on boxes, smoking, phone calls) and man the same mounted guns, which fire where the
+  host's fire. The joiner's own
   reinforcements are switched off. One PC.
 - **NPCs react to the joiner**: the joiner's hits alarm the host's NPCs; hands-up and shove reactions to the joiner
   are passed to the host. One PC.
