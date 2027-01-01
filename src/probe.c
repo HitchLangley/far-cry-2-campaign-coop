@@ -602,11 +602,15 @@ static void tgt_why(void);
 static DWORD g_agupd_real;
 static int g_tgtav = 2;               /* tgtav 0|1|2: host NPCs nearer the joiner's avatar take it as the player: 1 in their threat scan, 2 (default) in their whole update */
 static int g_pvpimpact;               /* pvpimpact 0|1: collisions with the avatar and type 7 impacts between players do damage (default 0: dropped) */
+static int g_pupdmg;                  /* pupdmg 0|1: joiner, damage on puppets from anything but our player lands locally (default 0: dropped, the host decides) */
 static int g_pdmglog;                 /* pdmglog 0|1: log what reaches the player damage handler 6A2880 (research) */
 static unsigned g_coll_seen;
 static int g_colllog;                 /* colllog 0|1: log who builds collision stims near the avatar (research) */
 static float av_dist_me(void);
 static float npc_hp(BYTE *obj, float *hpmax);
+static int g_fpscap;                /* fpscap N: at most N frames a second (0 = off) */
+static int g_spinlog;
+static void spin_tick(DWORD now);
 static int g_acstream;               /* acstream 0|1: animcheck probe stream (ac_tick) */
 static FILE *g_acf;
 static int g_perf = 1;                /* perf 0|1: frame timing log (perf_frame) */
@@ -614,6 +618,7 @@ static int g_cfav;                   /* cfav 0|1 (experiment): the avatar loses 
 static int g_npchitsrc = 1;          /* npchitsrc 0|1: the joiner's hits reach the host NPC as hits by the host's player (its AI ignores the avatar) */
 static int g_npcinterp = 300;        /* npcinterp <ms>: puppets are placed on the host's path this far back; 0 = NetPlayer physics */
 static DWORD g_np_react[64];     /* joiner: the puppet plays its own reaction until then (NRE1): host anim vars wait */
+static unsigned g_npf_shown[64], g_npf_skip[64][3], g_npf_stale[64];   /* puppet shots shown / skipped (far, layer 0 unset, mounted), stale pulls, per 10 s */
 static unsigned long long g_dd_id;   /* dumpd: NPC whose desired-state block is logged */
 static DWORD g_dd_until;  /* hit sync on by default; stimlog turns on event logging */
 static void av_remove(void);
@@ -1819,6 +1824,10 @@ static void native_cmd(const char *ln)
         g_npcfirevar = n; logf_("npcfirevar %d", n);
     } else if (sscanf(ln, "npcfire %d", &n) == 1) {
         g_npcfire = n; logf_("npcfire %d", n);
+    } else if (sscanf(ln, "fpscap %d", &n) == 1) {
+        g_fpscap = n; logf_("fpscap %d", n);
+    } else if (sscanf(ln, "spinlog %d", &n) == 1) {
+        g_spinlog = n; logf_("spinlog %d", n);
     } else if (sscanf(ln, "avai %d", &n) == 1) {
         g_avai = n; g_avai_missing = 0; logf_("avai %d (next avatar spawn)", n);
     } else if (sscanf(ln, "cflog %d", &n) == 1) {
@@ -1851,6 +1860,8 @@ static void native_cmd(const char *ln)
         g_pdmglog = n; logf_("pdmglog %d", n);
     } else if (sscanf(ln, "pvpimpact %d", &n) == 1) {
         g_pvpimpact = n; logf_("pvpimpact %d", n);
+    } else if (sscanf(ln, "pupdmg %d", &n) == 1) {
+        g_pupdmg = n; logf_("pupdmg %d", n);
     } else if (sscanf(ln, "tgtav %d", &n) == 1) {
         g_tgtav = n; logf_("tgtav %d", n);
     } else if (sscanf(ln, "tgtwbp %d", &n) == 1) {
@@ -2860,9 +2871,13 @@ static int av_valid(void)
     return g_av_mat && g_av_body != g_body && !IsBadWritePtr(g_av_mat, 0x40) && !IsBadReadPtr(g_av_body, 4) && *(unsigned *)g_av_body == (unsigned)(g_base + RVA_BODY_VTABLE);
 }
 
+static BYTE *g_tgt_aag;     /* defined with tgtav below */
 static void av_remove(void)
 {
     char code[128], out[64];
+    /* NPC updates later in this frame still took the freed agent as the player: the host crashed (D+96AB88) when the
+     * peer left during a fight */
+    g_tgt_aag = NULL;
     if (g_av_id) {
         snprintf(code, sizeof code, "RemoveEntity('%llu') __out = 'removed'", g_av_id);
         lua_eval(code, out, sizeof out);
@@ -2877,7 +2892,7 @@ static void av_remove(void)
 static BYTE *g_st_obj[2];   /* defined with the stim hooks below */
 static void av_forget(void)
 {
-    g_st_obj[0] = NULL;
+    g_st_obj[0] = NULL; g_tgt_aag = NULL;
     g_av_id = 0; g_av_body = g_av_mat = NULL; g_av_have = 0; av_compass(0);
     memset(g_av_wc, 0, sizeof g_av_wc);
     ply_del("avatar forgotten");
@@ -3044,6 +3059,16 @@ static int __attribute__((thiscall)) st_hook(BYTE *self, BYTE *ev)
         }
         /* type 4 stims are perception ("seen/heard", amount 0-1): they stay local; the rest is damage */
         int dmg = *(int *)(ev + 0x48) != 4 && *(int *)(ev + 0x58);
+        /* joiner: a puppet's health and death come from the host (NPC1). Damage on a puppet from anything but our player
+         * (the other puppets' replayed bullets, the host avatar's replayed shots, explosions) landed here as well, so a
+         * puppet could die on the joiner while its NPC lived on: A/B 2026-12-16, NPC 2051447990538732583 lay dead on B
+         * for 2.5 min while on A it fought on and hit B 6 times. Dropped; our player's hits still land (hit reaction)
+         * and go to the host above. pupdmg 1 keeps them. */
+        if (g_hitsync && s == 2 && g_npc_role == 2 && dmg && by != g_net_id && !g_pupdmg) {
+            static unsigned n;
+            if (++n <= 50) logf_("npc hit: dropped local damage on puppet %llu (type %d, amount %d, src %llu, inst %llu) - the host decides", npc_id_of(self), *(int *)(ev + 0x48), *(int *)(ev + 0x58), src, inst);
+            return 0;
+        }
         if (g_hitsync && s == 0 && g_npc_role == 1 && dmg && src && src != g_net_id && npc_is_synced(src) && g_ns != INVALID_SOCKET) {
             NpcHitPkt nk;
             st_pack(&nk.h, ev, evt);
@@ -3448,6 +3473,51 @@ static int agent_list_walk(void (*cb)(unsigned long long id, BYTE *obj, BYTE *ag
         cb(*(unsigned long long *)holder, obj, ag, ctx);
     }
     return n;
+}
+static int npc_hp_alive(BYTE *obj) { float mx = 0; return npc_hp(obj, &mx) > 0; }
+/* spinlog 0|1: share of NPC samples whose body turned over 60 degrees in 200 ms, every 5 s, with or without the network
+ * (a solo fight is the baseline for the spinning NPCs) */
+static int g_spinlog;
+static struct { unsigned long long id; float y; DWORD t; } g_spn[64];
+static unsigned g_spn_n, g_spn_s, g_spn_w, g_spn_ids;
+static void spin_cb(unsigned long long id, BYTE *obj, BYTE *agent, void *ctx)
+{
+    DWORD now = *(DWORD *)ctx;
+    float y = atan2f(*(float *)(obj + 0x34), *(float *)(obj + 0x30)) * 57.29578f, d;
+    int i, f = -1, st = IsBadReadPtr(agent, 0x278) ? -1 : *(int *)(agent + 0x274);
+    if (st < 2 || st > 5 || !npc_hp_alive(obj)) return;   /* fighting NPCs only */
+    for (i = 0; i < 64; i++) { if (g_spn[i].id == id) { f = i; break; } if (f < 0 && now - g_spn[i].t > 3000) f = i; }
+    if (f < 0) return;
+    if (g_spn[f].id == id && now - g_spn[f].t < 400) {
+        d = fabsf(fmodf(y - g_spn[f].y + 540.0f, 360.0f) - 180.0f);
+        g_spn_n++; if (d > 60.0f) g_spn_s++; if (d > 20.0f) g_spn_w++;
+    } else g_spn_ids++;
+    g_spn[f].id = id; g_spn[f].y = y; g_spn[f].t = now;
+}
+static void spin_tick(DWORD now)
+{
+    static DWORD last, lastlog;
+    static unsigned calls;
+    if (g_fpscap > 0) {
+        static LARGE_INTEGER fq, prev;
+        LARGE_INTEGER q;
+        if (!fq.QuadPart) { QueryPerformanceFrequency(&fq); }
+        for (;;) {
+            QueryPerformanceCounter(&q);
+            if (q.QuadPart - prev.QuadPart >= fq.QuadPart / g_fpscap) break;
+            Sleep((q.QuadPart - prev.QuadPart) * 1000 / fq.QuadPart + 2 < 1000 / g_fpscap ? 1 : 0);
+        }
+        prev = q; now = GetTickCount();
+    }
+    calls++;
+    if (!g_spinlog || now - last < 200) return;
+    last = now;
+    agent_list_walk(spin_cb, &now);
+    if (now - lastlog >= 5000) {
+        lastlog = now;
+        logf_("spinlog: %u of %u samples over 60 deg in 200 ms (%.1f%%), %.1f%% over 20; new fighters %u; %u calls/s", g_spn_s, g_spn_n, g_spn_n ? 100.0f * g_spn_s / g_spn_n : 0.0f, g_spn_n ? 100.0f * g_spn_w / g_spn_n : 0.0f, g_spn_ids, calls / 5);
+        calls = 0; g_spn_n = g_spn_s = g_spn_w = g_spn_ids = 0;
+    }
 }
 static void agent_count_cb(unsigned long long id, BYTE *obj, BYTE *agent, void *ctx) { (void)id; (void)obj; (void)agent; (*(int *)ctx)++; }
 static int npc_scan_step(IncScan *s, size_t budget, void (*cb)(unsigned long long id, BYTE *obj, BYTE *agent, void *ctx), void *ctx)
@@ -3876,6 +3946,17 @@ static void nms_apply(unsigned long long id, BYTE *obj, const unsigned *v)
             if (++g_nms_set <= 300 || g_mslog) logf_("nms: puppet %llu layer %d: %x -> host's %x", id, l, cur[l], g_nms_j[i].ms[l]);
             ((req_t)(g_base + 0x51F500))(ac, g_nms_j[i].ms[l], l, 0, 0.0f);
         }
+}
+/* why a puppet's layer 0 has no move state (npcfire stats): host's id, requested, tries, resources */
+static void nms_diag(unsigned long long id, BYTE *obj, char *out, int n)
+{
+    const unsigned *v = obj ? npc_animvars(obj) : NULL;
+    int i, d;
+    for (i = 0; i < 128 && g_nms_j[i].id != id; i++) ;
+    for (d = 0; d < 128 && g_ndp_j[d].id != id; d++) ;
+    snprintf(out, n, "layer0 now %x, host %x (entry %s, ok %d, done %x, tries %d), ndp %s (host ids %u, added %u, ok %d)",
+             v ? *(const int *)((const BYTE *)v - 0x10 + 0x220) : -2, i < 128 ? g_nms_j[i].ms[0] : -2, i < 128 ? "yes" : "no", i < 128 ? g_nms_j[i].ok : -1,
+             i < 128 ? g_nms_j[i].done[0] : -2, i < 128 ? g_nms_j[i].tries[0] : -1, d < 128 ? "yes" : "no", d < 128 ? g_ndp_j[d].n : 0, d < 128 ? g_ndp_j[d].na : 0, d < 128 ? g_ndp_j[d].ok : -1);
 }
 /* a layer whose move state has no animation loaded here (the host's AI streamed it in for the NPC, the puppet's did
  * not): FUN_10284770 asks both of its blend nodes for it (vf+0x80) and passed null on to FUN_10282d10 (Dunia+282D52,
@@ -4556,7 +4637,7 @@ static void npc_join_find_cb(unsigned long long id, BYTE *obj, BYTE *agent, void
 {
     int j;
     (void)obj; (void)ctx;
-    for (j = 0; j < g_np_n; j++) if ((g_np[j].id == id || (g_np[j].lid && g_np[j].lid == id)) && !g_np[j].agent) g_np[j].agent = agent;
+    for (j = 0; j < g_np_n; j++) if ((g_np[j].lid ? g_np[j].lid == id : g_np[j].id == id && !(id >> 63)) && !g_np[j].agent) g_np[j].agent = agent;
 }
 /* per synced NPC: shots seen (start_shoot events), health; host and joiner lines compare by id */
 static void npc_stat(void)
@@ -4718,6 +4799,14 @@ static void npc_join_tick(DWORD now)
         BYTE *obj = entity_obj(g_np[j].lid ? g_np[j].lid : g_np[j].id, &hd), *m;
         NpcEnt *e = &g_np[j].e;
         if (hd) (*(int *)((BYTE *)hd + 8))--;
+        /* ids with the high bit are handed out by each game on its own: an entity here with the id of a host's NPC is
+         * something else (2027-01-01: one without an AI agent was taken for the NPC, which was then never spawned and
+         * shot both players unseen) */
+        if (obj && !g_np[j].lid && (g_np[j].id >> 63) && g_np[j].state == 0) {
+            static unsigned long long told;
+            if (told != g_np[j].id) { told = g_np[j].id; logf_("npcsync join: our own entity has the id of host NPC %llu (object vt %lx) - ignored", g_np[j].id, (unsigned long)(*(DWORD *)obj - (DWORD)g_base)); }
+            obj = NULL;
+        }
         if (!obj) {
             /* not in this world (spawned on the host after the save): ask for its archetype, at most every 3 s */
             if (g_np[j].state == 1 && !g_np[j].gone) { g_np[j].gone = 1; logf_("npcsync join: puppet %llu is gone from this world", g_np[j].id); }
@@ -4870,29 +4959,48 @@ static void npc_join_tick(DWORD now)
                     static unsigned seen_p[NPC_MAX];
                     static DWORD pull_t[NPC_MAX];
                     if (e->pulls != seen_p[j]) { seen_p[j] = e->pulls; pull_t[j] = now; }
-                    if (now - pull_t[j] > 250) fired[j] = e->pulls;
+                    if (now - pull_t[j] > 250) { if (e->pulls != fired[j]) g_npf_stale[j] += e->pulls - fired[j]; fired[j] = e->pulls; }
                 }
                 if (e->pulls != fired[j] && now - fire_t[j] >= 110) {
                     if (e->pulls - fired[j] > 2) fired[j] = e->pulls - 1;
                     fired[j]++; fire_t[j] = now; g_np_firet[j] = now;
+                    if (h >= 80.0f) g_npf_skip[j][0]++; else if (!npc_layer0_ok(obj)) g_npf_skip[j][1]++; else if (ndp_mounted(g_np[j].id)) g_npf_skip[j][2]++; else g_npf_shown[j]++;
                     if (h < 80.0f && npc_layer0_ok(obj) && !ndp_mounted(g_np[j].id)) { static unsigned logged; static const float mo[3] = { 0, 0, 1.5f }; int q; /* fire block only, as the avatar's default (state) mode: NetPlayer hands it to the weapon; direct calls crashed */ *(int *)(m + 0x1A0) = -1; m[0x19C] = 1; *(unsigned *)(m + 0x218) = 0xFFFFFFFFu; *(unsigned *)(m + 0x21C) = 0xFFFFFFFFu; m[0x214] = 1; np_pos(m + 0x1A4, t); for (q = 0; q < 3; q++) np_q(m + 0x220 + 0x14 * q, mo[q], 3.0f); if (g_npcfirevar) npc_fire(obj, t); if (logged++ < 30) logf_("npcfire: puppet %llu fired (%u of %u) at (%.1f %.1f %.1f), host impact (%.1f %.1f %.1f)", g_np[j].id, fired[j], e->pulls, t[0], t[1], t[2], e->shot[0], e->shot[1], e->shot[2]); }
-                }
-                {
-                    /* 0x121ADE93 is the startshooting signal: the weapon keeps firing (and its sound loops) until stopshooting */
-                    static unsigned char stopped[NPC_MAX];
-                    if (fire_t[j] && now - fire_t[j] < 150) stopped[j] = 0;
-                    else if (fire_t[j] && !stopped[j]) {
-                        typedef void *(__attribute__((thiscall)) *tags_t)(void *pawn);
-                        typedef void (__attribute__((thiscall)) *ev_t)(void *tags, unsigned ev);
-                        void *pw = ((np_getcomp_t)(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDE39C)), *tg;
-                        stopped[j] = 1;
-                        tg = pw ? ((tags_t)(*(void ***)pw)[0x78 / 4])(pw) : NULL;
-                        if (tg) ((ev_t)(g_base + 0x29DA10))(tg, 0x45009466u);   /* stopshooting */
-                    }
                 }
                 if (fire_t[j] && now - fire_t[j] < 1500 && h < 80.0f) {
                     float yaw = atan2f(-dx, dy), pitch = atan2f(dz, h);
                     np_q(m + 0xAC, pitch, 360.0f); np_q(m + 0xC0, yaw, 360.0f); np_q(m + 0xD4, pitch, 360.0f); np_q(m + 0xE8, yaw, 360.0f);
+                }
+            }
+        }
+        {
+            /* 0x121ADE93 is the startshooting signal: the weapon keeps firing (and its sound loops) until stopshooting.
+             * The stop used to go once, 150 ms after the last shot, and only while the puppet was alive, not mounted and
+             * firing was on: a host NPC that died or mounted right after a burst left its puppet firing forever (owner:
+             * "some bots' fire loops endlessly"). Now it always goes, again at 0.6 s and 2 s. */
+            static unsigned char stops[NPC_MAX];
+            static DWORD lastfire[NPC_MAX];
+            DWORD ft = g_np_firet[j];
+            if (ft != lastfire[j]) { lastfire[j] = ft; stops[j] = 0; }
+            if (ft && stops[j] < 3 && now - ft >= (stops[j] == 0 ? 150u : stops[j] == 1 ? 600u : 2000u)) {
+                typedef void *(__attribute__((thiscall)) *tags_t)(void *pawn);
+                typedef void (__attribute__((thiscall)) *ev_t)(void *tags, unsigned ev);
+                void *pw = ((np_getcomp_t)(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDE39C)), *tg;
+                stops[j]++;
+                tg = pw ? ((tags_t)(*(void ***)pw)[0x78 / 4])(pw) : NULL;
+                if (tg) ((ev_t)(g_base + 0x29DA10))(tg, 0x45009466u);   /* stopshooting */
+            }
+        }
+        {
+            static DWORD statlog;
+            if (now - statlog > 10000) {
+                int q;
+                statlog = now;
+                for (q = 0; q < g_np_n; q++) if (g_npf_shown[q] || g_npf_skip[q][0] || g_npf_skip[q][1] || g_npf_skip[q][2] || g_npf_stale[q]) {
+                    char dg[260] = "";
+                    if (g_npf_skip[q][1]) nms_diag(g_np[q].id, g_np[q].obj, dg, sizeof dg);
+                    logf_("npcfire stats %llu: shown %u, skipped far %u, layer0 %u, mounted %u, stale pulls %u%s%s", g_np[q].id, g_npf_shown[q], g_npf_skip[q][0], g_npf_skip[q][1], g_npf_skip[q][2], g_npf_stale[q], dg[0] ? "; " : "", dg);
+                    g_npf_shown[q] = g_npf_skip[q][0] = g_npf_skip[q][1] = g_npf_skip[q][2] = g_npf_stale[q] = 0;
                 }
             }
         }
@@ -7330,8 +7438,8 @@ static void pump_main(void)
     run_cmd(g_states[0].L);
     g_busy = 0;
 }
-static BOOL WINAPI h_PeekMessageA(LPMSG m, HWND h, UINT a, UINT b, UINT c) { if (!g_quitting) { hold_tick(); net_tick(); watchd_tick(); fire_latch_tick(); pump_main(); } return o_PeekMessageA(m, h, a, b, c); }
-static BOOL WINAPI h_PeekMessageW(LPMSG m, HWND h, UINT a, UINT b, UINT c) { if (!g_quitting) { hold_tick(); net_tick(); watchd_tick(); fire_latch_tick(); pump_main(); } return o_PeekMessageW(m, h, a, b, c); }
+static BOOL WINAPI h_PeekMessageA(LPMSG m, HWND h, UINT a, UINT b, UINT c) { if (!g_quitting) { hold_tick(); net_tick(); spin_tick(GetTickCount()); watchd_tick(); fire_latch_tick(); pump_main(); } return o_PeekMessageA(m, h, a, b, c); }
+static BOOL WINAPI h_PeekMessageW(LPMSG m, HWND h, UINT a, UINT b, UINT c) { if (!g_quitting) { hold_tick(); net_tick(); spin_tick(GetTickCount()); watchd_tick(); fire_latch_tick(); pump_main(); } return o_PeekMessageW(m, h, a, b, c); }
 
 static int __cdecl h_gettop(void *L)
 {
