@@ -4582,11 +4582,13 @@ static void npc_face(int j, BYTE *obj)
  * sync and the original files, spinlog), which the joiner saw as bots spinning. A standing puppet waits while the host's
  * newest states, 300 ms ahead of what is shown, still whirl, then turns the short way; a circle is never completed. */
 static int g_npcyaw = 1;
+static float g_np_yaw[NPC_MAX];      /* the yaw a puppet is shown with, and when it was set */
+static DWORD g_np_yawt[NPC_MAX];
 static float npc_yaw_wrap(float d) { while (d > 3.14159265f) d -= 6.2831853f; while (d < -3.14159265f) d += 6.2831853f; return d; }
 static float npc_yaw_calm(int j, DWORD now, float want, int shooting)
 {
     static float shown[NPC_MAX], acc[NPC_MAX];
-    static DWORD at[NPC_MAX], calm[NPC_MAX], held[NPC_MAX];
+    static DWORD at[NPC_MAX], calm[NPC_MAX], held[NPC_MAX], jump[NPC_MAX];
     static unsigned long long who[NPC_MAX];
     unsigned n = g_np_sn[j];
     float d, mx, dt = (float)(now - at[j]) * 0.001f;
@@ -4597,13 +4599,16 @@ static float npc_yaw_calm(int j, DWORD now, float want, int shooting)
         const NpSample *a = &g_np_s[j][(n - 1) & 7], *b = &g_np_s[j][(n - 2) & 7], *c = &g_np_s[j][(n - 3) & 7];
         float dx = a->p[0] - c->p[0], dy = a->p[1] - c->p[1];
         stand = dx * dx + dy * dy < 0.15f * 0.15f;
-        whirl = fabsf(npc_yaw_wrap(a->y - b->y)) > 0.7f;   /* 40 degrees in a packet: not where it will end */
+        /* 40 degrees in a packet: not where it will end. Followed again after 0.5 s without such a jump (0.2 s let the
+         * puppet start after every short pause of a whirling NPC: twitching) */
+        if (fabsf(npc_yaw_wrap(a->y - b->y)) > 0.7f) jump[j] = a->t | 1;
+        whirl = jump[j] && now - jump[j] < 500;
     }
     d = npc_yaw_wrap(want - shown[j]);
     if (fabsf(d) < 0.1f) { if (!calm[j]) calm[j] = now | 1; if (now - calm[j] > 400) acc[j] = 0; } else calm[j] = 0;
     if (!stand) acc[j] = 0;
     else if (!shooting && whirl) return shown[j];
-    mx = (stand ? 7.0f : 12.0f) * dt;   /* 400 / 690 degrees a second */
+    mx = (stand && !shooting ? 5.0f : 12.0f) * dt;   /* 290 / 690 degrees a second */
     if (d > mx) d = mx; else if (d < -mx) d = -mx;
     if (stand && !shooting && fabsf(acc[j] + d) > 4.7f) {   /* 270 degrees one way without a rest: rest 0.8 s */
         if (!held[j]) held[j] = now | 1;
@@ -4647,7 +4652,7 @@ static void npc_place(int j, BYTE *obj, DWORD now)
             float sx = s[0] - p[0], sy = s[1] - p[1], q = sx * sx + sy * sy;
             if ((s[0] != 0 || s[1] != 0) && q > 1.0f && q < 150.0f * 150.0f) { p[3] = atan2f(sy, sx) - 1.5707963f; shooting = 1; }
         }
-        if (g_npcyaw) p[3] = npc_yaw_calm(j, now, p[3], shooting);
+        if (g_npcyaw) { p[3] = npc_yaw_calm(j, now, p[3], shooting); g_np_yaw[j] = p[3]; g_np_yawt[j] = now | 1; }
     }
     if (!IsBadWritePtr(r, 0x30)) {
         r[0] = cosf(p[3]); r[1] = sinf(p[3]); r[2] = 0;
@@ -4964,6 +4969,16 @@ static void npc_join_tick(DWORD now)
         }
         m = g_np[j].mem;
         if (!m) continue;
+        if (!g_np[j].mb) {
+            /* a fresh spawn can lack its third-person beautifier when it becomes a puppet ("main vt 00000000"); the update
+             * hook that moves the puppet sits on it, and without a second try the puppet stood at its spawn point while
+             * the host's NPC fought elsewhere (2027-01-01: 44 m off, unseen by the joiner) */
+            BYTE *bc = ((gcomp_t)(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDEAD4));
+            if (bc && *(BYTE **)(bc + 0x28)) {
+                mf_install(bc); g_np[j].mb = *(BYTE **)(bc + 0x28);
+                logf_("npcsync join: puppet %llu got its main beautifier late (vt %08x), it moves now", g_np[j].id, **(unsigned **)(bc + 0x28));
+            }
+        }
         /* the host stopped reporting a live NPC near us while its other NPCs still arrive and its list is not full: it left
          * the host's world (seen after the host's player was moved 80 m: two puppets stood frozen for 190 s). No statues */
         if (e->hp > 0 && now - g_np[j].last > 8000 && now - g_np_lastrx < 1000 && g_np_hostcount < NPC_MAX) {
@@ -5029,6 +5044,8 @@ static void npc_join_tick(DWORD now)
             }
         }
         { static const int aimf[4] = { 0xAC, 0xC0, 0xD4, 0xE8 }; for (k = 0; k < 4; k++) { *(int *)(m + aimf[k] + 8) = k ? e->aim[k] : 0; m[aimf[k] + 4] = 1; } }
+        /* the look and body yaw go with the yaw it is shown with: the host's own whirled on in the torso */
+        if (g_npcyaw && g_np_yawt[j] && now - g_np_yawt[j] < 500) { np_q(m + 0xC0, g_np_yaw[j], 360.0f); np_q(m + 0xE8, g_np_yaw[j], 360.0f); }
         {
             /* replay the host's trigger pulls and, while shooting, look at the target (our player) */
             static unsigned fired[NPC_MAX];
