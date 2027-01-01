@@ -391,8 +391,9 @@ static unsigned g_sig_deny[32], g_sig_allow[32] = {
     /* reload_now, reload_now_singlebullet, _cycle, _end, reload_abort: lost with the allow list (84e38d1), the avatar never
      * reloaded. Only these: "reload" itself asks for a reload of the avatar's own magazine */
     0xAF41179Bu, 0x3F456FDFu, 0x414979CBu, 0x4B4399E4u, 0x78D1783Du,
+    0x7C95F3D8u,                   /* take_malaria_pill */
 };
-static int g_sig_ndeny, g_sig_nallow = 10;
+static int g_sig_ndeny, g_sig_nallow = 11;
 static void door_target_send(void);
 static int sig_listed(const unsigned *l, int n, unsigned h);
 static int patch_iat(HMODULE m)
@@ -6820,6 +6821,21 @@ static void sig_tick(DWORD now)
         g_sig_mydrv = player_ready(g_net_id) ? pawn_driver(g_net_id) : NULL;
         g_sig_avdrv = g_av_id ? pawn_driver(g_av_id) : NULL;
     }
+    {
+        /* the peer switched weapons among the shells: no "end" signal comes, the avatar stayed in the shell cycle and took
+         * no other signal (pills). Silent for 2 s: reload_abort, twice a second until it is out */
+        static DWORD ab_t;
+        if (g_sig_rl_t && g_av_id && now - g_sig_rl_t > 2000 && (int)(now - g_sig_rl_t) > 0 && now - ab_t >= 500) {
+            void *hd = NULL;
+            BYTE *obj = entity_obj(g_av_id, &hd), *st = obj ? pawn_state_of(obj) : NULL, *pw;
+            if (hd) (*(int *)((BYTE *)hd + 8))--;
+            ab_t = now;
+            if (st && state_takes(st, 0x4B4399E4u) && state_takes(st, 0x78D1783Du)) {
+                if ((pw = pawn_comp_of(g_av_id))) pawn_state_event(pw, 0x78D1783Du);
+                if (g_siglog) logf_("sig: avatar's shell reload aborted, the peer is silent");
+            } else if (st) g_sig_rl_t = 0;
+        }
+    }
     if (g_siglog && g_av_id) {
         /* which beautifiers drive the avatar (main +0x28, base +0x2C = NetPlayer): logged when they change */
         static unsigned last_m, last_b;
@@ -6850,7 +6866,7 @@ static void sig_tick(DWORD now)
     while (g_sig_r != g_sig_w) {
         unsigned h = g_sig_ring[g_sig_r & 511].hash, c = g_sig_ring[g_sig_r & 511].caller;
         void *d = g_sig_ring[g_sig_r & 511].drv;
-        /* only listed signals: weapon ones (switch, select_*, drawweapon_now, shooting, reload) doubled what the weapon
+        /* only listed signals: weapon ones (switch, select_*, drawweapon_now, shooting) doubled what the weapon
          * sync already does and the avatar lost its weapon; door / heal graphs are first-person (arm-only animation,
          * cinematic beautifier, "Use Door" on the player's own target) and broke the avatar */
         int mine = d == g_sig_mydrv, tx;
