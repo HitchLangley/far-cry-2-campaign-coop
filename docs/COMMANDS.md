@@ -28,7 +28,7 @@ host's `coop_auto.txt` (`worldsync join;...` for the joiner); `start-coop` adds 
 | `avmode np <archetype> [yaw] [x] [y]` / `avmode body` | how the other player's avatar is shown |
 | `skin <name>\|own` | how the other player sees you, e.g. `skin Josip_Idromeno`; kept in `coop_skin.txt` (for the host chosen in the menu, or for any game) |
 | `vkey <DIK code, hex> [ms]` | test: press a key inside the game even when its window is in the background; needs a file `coop_vkeys.txt` next to the probe at start |
-| `voice 0\|1` | the other player's avatar shouts when that player is wounded (default 1; on the host only with `avai 1`). `voicelog 1\|2` logs it |
+| `voice 0\|1\|2` | shouts when wounded: off, the other player's avatar only, our own player too (default 2; on the host the avatar needs `avai 1`). `voicelog 1\|2` logs it |
 | `beside <archetype> <right> <back>` | test: spawn an archetype next to the avatar, facing us, to compare looks in the same light |
 | `hitsync 0\|1` | hit sync between players and NPCs (default 1) |
 | `vehsync 0\|1` | vehicle sync (default 1) |
@@ -47,7 +47,7 @@ host's `coop_auto.txt` (`worldsync join;...` for the joiner); `start-coop` adds 
 | `npchitsrc 0\|1` | the joiner's hits reach the host as hits by the host's player (default 1) |
 | `reinfblock 0\|1` | the joiner's own reinforcement spawning off (default 1) |
 | `npcfire 0\|1` | puppets replay the host's trigger pulls (default 1; see issue #1) |
-| `avai 0\|1` | host, experiment: the next avatar is `coop.PawnPlayerAI` so host NPCs fight the joiner; needs `tools/make_avatar_ai.py` |
+| `avai 0\|1` | host (default 1): the next avatar is `coop.PawnPlayerAI` so host NPCs fight the joiner; needs `tools/make_avatar_ai.py` |
 | `npcanim`, `nmssync`, `nmslayers 2\|3`, `npcface`, `npcz`, `npcflag`, `npcsigdrop`, `npcrespawn`, `nsgsync` | finer switches for puppet animation, facing and height (see the source) |
 
 ## Testing and research
@@ -73,4 +73,4 @@ The full list is the command parser in `src/probe.c` (function `run_native`).
 | `perf 0\|1` | frame times and the probe's share every 10 s (on by default) |
 | `scanms <ms>` | time budget per frame of the remaining memory scans |
 | `agentlist 0\|1\|2` | NPCs from the game's agent list (default), the memory scan, or compare both once |
-| `cflog 0\|1`, `cfdump`, `cfav 0\|1` | town ceasefire research: log the alarm and agents' zone state, dump agents, take the avatar out of the ceasefire zone while the town is alarmed (experiment) |
+| `cflog 0\|1`, `cfdump`, `cfav 0\|1` | town ceasefire research: log the alarm and agents' zone state, dump agents, take the avatar out of the ceasefire zone while the town is alarmed (default 1) |

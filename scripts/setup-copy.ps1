@@ -12,8 +12,11 @@ Does not touch the real install, the real profile or the real saves.
      then checks that exactly those 17 bytes changed
   4. puts the probe (-Probe, default dinput8.dll next to this script) into the copy's bin folder; if a
      SHA256SUMS.txt lies next to this script, the probe must match it
-  5. creates Documents\My Games\FC2test_<letter> with GamerProfile.xml and Saved Games\<save>.sav from -PrivateDir
-     (a GamerProfile.xml and the one .sav both PCs load; keep these private)
+  5. creates Documents\My Games\FC2test_<letter> with GamerProfile.xml and the .sav files from -PrivateDir
+     (the saves both PCs load; keep these private). Files there that differ stop the script; with -Update the old ones
+     are kept next to them as <name>.before-<time>
+  6. with -PatchDir: puts its patch.fat / patch.dat (entity library with the avatars) into the copy's Data_Win32, and
+     writes coop_flags.txt / coop_auto.txt for the role of the letter (A host, B joiner)
 
   powershell -ExecutionPolicy Bypass -File setup-copy.ps1 -Letter B -PrivateDir <folder with GamerProfile.xml and the .sav>
 #>
@@ -23,6 +26,8 @@ param(
     [string]$Probe = (Join-Path $PSScriptRoot 'dinput8.dll'),
     [string]$GameDir,
     [string]$TestDir,
+    [string]$PatchDir,
+    [switch]$Update,
     [string]$Documents = [Environment]::GetFolderPath('MyDocuments')
 )
 $ErrorActionPreference = 'Stop'
@@ -33,7 +38,8 @@ function Say($m) { Write-Output ("[setup] " + $m) }
 # 1. game
 if (-not $GameDir) {
     $libs = @()
-    foreach ($s in "${env:ProgramFiles(x86)}\Steam", "$env:ProgramFiles\Steam") {
+    $reg = (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath
+    foreach ($s in @($reg, "${env:ProgramFiles(x86)}\Steam", "$env:ProgramFiles\Steam" | Where-Object { $_ })) {
         $vdf = Join-Path $s 'steamapps\libraryfolders.vdf'
         if (Test-Path $vdf) { $libs += $s; $libs += (Select-String -Path $vdf -Pattern '"path"\s+"([^"]+)"' | ForEach-Object { $_.Matches[0].Groups[1].Value -replace '\\\\', '\' }) }
     }
@@ -65,23 +71,30 @@ if (Test-Path $sumsFile) {
 $prof = Join-Path $PrivateDir 'GamerProfile.xml'
 $saves = @(Get-ChildItem $PrivateDir -Filter *.sav -File -Recurse)
 if (-not (Test-Path $prof)) { throw "no GamerProfile.xml in $PrivateDir" }
-if ($saves.Count -ne 1) { throw "expected exactly one .sav in $PrivateDir, found $($saves.Count)" }
+if ($saves.Count -lt 1) { throw "no .sav in $PrivateDir" }
+if ($PatchDir) { foreach ($f in 'patch.fat', 'patch.dat') { if (-not (Test-Path (Join-Path $PatchDir $f))) { throw "no $f in $PatchDir" } } }
 
 # 2. test copy
 if (-not $TestDir) { $TestDir = Join-Path (Split-Path $GameDir -Qualifier) ("fc2-coop\test-" + $Letter.ToLower()) }
 $bin = Join-Path $TestDir 'bin'
-if (Test-Path (Join-Path $bin 'Dunia.dll.orig')) {
+$busy = Join-Path $TestDir 'copying.txt'   # there while the copy is not complete: a broken run goes on from where it was
+if (Get-Process FarCry2 -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$TestDir\*" }) { throw 'the test copy is running: close it first' }
+if ((Test-Path (Join-Path $bin 'Dunia.dll.orig')) -and -not (Test-Path $busy)) {
     Say "test copy already set up in $TestDir, not copying again"
 }
 else {
-    if (Test-Path $TestDir) { throw "$TestDir exists but is not a finished test copy; remove it or pass another -TestDir" }
-    Say "copying the game to $TestDir (about 3.7 GB) ..."
+    if ((Test-Path $TestDir) -and -not (Test-Path $busy)) { throw "$TestDir exists but is not a finished test copy; remove it or pass another -TestDir" }
+    $disk = Get-PSDrive (Split-Path $TestDir -Qualifier).TrimEnd(':')
+    if ($disk.Free -lt 5GB) { throw "only $([int]($disk.Free / 1GB)) GB free on $($disk.Name):, 5 GB needed; pass -TestDir on another drive" }
+    New-Item -ItemType Directory -Force $TestDir | Out-Null
+    Set-Content $busy 'setup-copy.ps1 is not finished'
+    Say "copying the game to $TestDir (about 3.7 GB, a few minutes) ..."
     robocopy $GameDir $TestDir /E /COPY:DAT /R:1 /W:1 /NFL /NDL /NP /NJH /NJS | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy failed (exit $LASTEXITCODE)" }
 
     # 3. patch the copy
     $d = Join-Path $bin 'Dunia.dll'
-    Copy-Item $d "$d.orig"
+    Copy-Item $d "$d.orig" -Force
     if ((Get-FileHash "$d.orig").Hash.ToLower() -ne $wantDunia) { throw 'backup copy does not match' }
     # 0xE0E094: profile and the save file that is opened; 0xE089A0: the folder the save list (Continue / Load Game)
     # is built from. With only the first, a copy on a PC that never ran the game lists no saves.
@@ -103,6 +116,7 @@ else {
     for ($i = 0; $i -lt $a.Length; $i++) { if ($a[$i] -ne $b[$i]) { $n++ } }
     if ($a.Length -ne $b.Length -or $n -ne 17) { throw "patch check failed: $n bytes differ (expected 17)" }
     Say 'patched the copy''s Dunia.dll (17 bytes in 3 strings; backup Dunia.dll.orig)'
+    Remove-Item $busy
 }
 
 # 4. probe
@@ -113,9 +127,28 @@ Say 'probe dinput8.dll installed in the test copy'
 $pdir = Join-Path $Documents "My Games\$name"
 $sdir = Join-Path $pdir 'Saved Games'
 New-Item -ItemType Directory -Force $sdir | Out-Null
-foreach ($pair in @(@{ src = $prof; dst = (Join-Path $pdir 'GamerProfile.xml') }, @{ src = $saves[0].FullName; dst = (Join-Path $sdir $saves[0].Name) })) {
-    if ((Test-Path $pair.dst) -and (Get-FileHash $pair.dst).Hash -ne (Get-FileHash $pair.src).Hash) { throw "$($pair.dst) exists and differs; not overwriting" }
+$pairs = @(@{ src = $prof; dst = (Join-Path $pdir 'GamerProfile.xml') }) + @($saves | ForEach-Object { @{ src = $_.FullName; dst = (Join-Path $sdir $_.Name) } })
+foreach ($pair in $pairs) {
+    if ((Test-Path $pair.dst) -and (Get-FileHash $pair.dst).Hash -ne (Get-FileHash $pair.src).Hash) {
+        if (-not $Update) { throw "$($pair.dst) exists and differs; not overwriting (-Update keeps the old one under another name)" }
+        Move-Item $pair.dst ("{0}.before-{1:yyyyMMdd-HHmmss}" -f $pair.dst, (Get-Date))
+    }
     Copy-Item $pair.src $pair.dst -Force
 }
-Say "test profile ready: $pdir (save $($saves[0].Name))"
+Say "test profile ready: $pdir ($($saves.Count) saves)"
+
+# 6. entity library patch and the control files
+if ($PatchDir) {
+    $data = Join-Path $TestDir 'Data_Win32'
+    foreach ($f in 'patch.fat', 'patch.dat') {
+        $dst = Join-Path $data $f
+        if (-not (Test-Path "$dst.orig")) { Copy-Item $dst "$dst.orig" }
+        Copy-Item (Join-Path $PatchDir $f) $dst -Force
+        if ((Get-FileHash $dst).Hash -ne (Get-FileHash (Join-Path $PatchDir $f)).Hash) { throw "$dst was not copied correctly" }
+    }
+    $who = if ($Letter -eq 'A') { 'host' } else { 'join' }
+    Set-Content (Join-Path $bin 'coop_flags.txt') "npc$who" -Encoding ascii
+    Set-Content (Join-Path $bin 'coop_auto.txt') "worldsync $who;avmode np player.MainCharacter.PawnPlayerNetwork 0 0 0" -Encoding ascii
+    Say "avatar patch and control files installed ($who)"
+}
 Say "done. Test copy: $TestDir"

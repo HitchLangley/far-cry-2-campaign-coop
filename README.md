@@ -10,7 +10,7 @@ Maintained by [HitchLangley](https://github.com/HitchLangley). Started from
 [MortyRei/fc2-coop-probe](https://github.com/MortyRei/fc2-coop-probe) (initial import, MIT);
 everything after that is developed here, on the `main` branch.
 
-<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 45% overall; joining 85%, partner avatar 85%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 64 h of AI-assisted development, 906 game test runs, 118 commits."></p>
+<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 45% overall; joining 85%, partner avatar 85%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 64 h of AI-assisted development, 912 game test runs, 119 commits."></p>
 
 The percentages are the maintainer's estimates (missions and world state weigh more in the overall figure); redraw with `python tools/make_progress_svg.py`.
 
@@ -22,12 +22,12 @@ over Steam. The newest work (enemies, NPC fights) has not been run on two PCs ye
 | Area | State |
 |---|---|
 | Joining | Works (two PCs): Story Mode > Cooperative menu row, Steam friend lobby, Steam "Join Game"; the joiner loads the host's save; reload together |
-| Partner avatar | Works: 19 looks (the twelve mercenaries and seven others), walking and running animations, heading, weapons with switch animations, shots, reloading, grenade throw, malaria attacks (falls to all fours, takes the pill, gets up), the syringe and wound healing, doors, map and GPS in the hand, each look with its own face and its own voice when wounded (on the host the voice needs `avai 1`) |
+| Partner avatar | Works: 19 looks (the twelve mercenaries and seven others), walking and running animations, heading, weapons with switch animations, shots, reloading, grenade throw, malaria attacks (falls to all fours, takes the pill, gets up), the syringe and wound healing, doors, map and GPS in the hand, each look with its own face and its own voice when wounded (you hear your own shouts too) |
 | Player hits | Works: a hit on the other player's avatar damages that player |
 | Vehicles | Works on one PC: both players in one car, seats with animations |
 | Time of day | Synced from the host |
 | NPCs | The host runs all NPCs; the joiner shows them as puppets: movement, idle actions (sitting, smoking), mounted guns. Fights are rough (see issues) |
-| Enemies attacking the joiner | Experiment, off by default (`avai 1` on the host, needs a patched entity library): host NPCs shoot the joiner and the hits take the joiner's health, at outposts and in towns (the town alarm is shared: whoever breaks the ceasefire, both players are hunted, and NPCs nearer the joiner fight the joiner) |
+| Enemies attacking the joiner | On by default since 2027-01-02 (`avai 0` on the host turns it off; needs the patched entity library): host NPCs shoot the joiner and the hits take the joiner's health, at outposts and in towns (the town alarm is shared: whoever breaks the ceasefire, both players are hunted, and NPCs nearer the joiner fight the joiner) |
 | Missions | First steps, one faction mission tested on one PC (accepted and completed by script commands, not played through): the host runs the mission; the joiner gets the same mission, objective, popups, map markers and mission layers, can ask the host to take a mission on offer, and both share one diamond wallet |
 | Not synced yet | Story missions asked for by the joiner, reputation, scripted scenes, pickups and other world state, death and revive, alarms at outposts (town alarms are synced) |
 
@@ -83,7 +83,7 @@ between two PCs on different networks over Steam.
   reinforcements are switched off. One PC.
 - **NPCs react to the joiner**: the joiner's hits alarm the host's NPCs; hands-up and shove reactions to the joiner
   are passed to the host. One PC.
-- **Enemies fight the joiner** (experiment, off by default, `avai 1`): host NPCs see and shoot the joiner's avatar
+- **Enemies fight the joiner** (on by default, `avai 0` turns it off): host NPCs see and shoot the joiner's avatar
   and the hits take the joiner's health. In towns the ceasefire alarm rises on both copies within about 0.1 s, and the
   NPCs nearer the joiner than the host take the joiner as their target, whichever player broke the ceasefire (the
   engine lets town NPCs fight only "the player"; for the NPCs nearer the joiner, the host treats the joiner's avatar
@@ -125,7 +125,8 @@ and, on each PC, a Steam account that owns Far Cry 2 and is a friend of the othe
    install, checks the
    `Dunia.dll` build and patches the copy so that it runs next to the normal game with its own profile and saves.
    It never touches the real install or the real saves.
-   `-PrivateDir` holds a `GamerProfile.xml` and the one save both players load; it goes into the copy's own profile.
+   `-PrivateDir` holds a `GamerProfile.xml` and the saves both players load; they go into the copy's own profile.
+   `-PatchDir` also installs a finished patch pair (step 2) and the control files; `-Update` refreshes an older setup.
 2. **Entity library patch.** The avatar needs the network player archetype from the Far Cry 2 modding guide's
    "Pre-gathered Files (NO CHANGES)" patch (`patch.fat` / `patch.dat` in `Data_Win32`). On top of it,
    `tools/make_peer_arrow.py` adds the other player's map arrow and `tools/make_map_twosided.py` makes the hand map
