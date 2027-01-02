@@ -392,15 +392,18 @@ static unsigned g_sig_deny[32], g_sig_allow[32] = {
      * reloaded. Only these: "reload" itself asks for a reload of the avatar's own magazine */
     0xAF41179Bu, 0x3F456FDFu, 0x414979CBu, 0x4B4399E4u, 0x78D1783Du,
     0x7C95F3D8u,                   /* take_malaria_pill */
+    0x7C18F540u,                   /* apply_syringe (its clip: keep_packages) */
+    0xDDEB2BBFu,                   /* heal_now: wound healing at low health, on one knee */
     0x34860AD4u,                   /* start_malaria_major_attack: the avatar falls to its knees (mal_avatar_tick) */
 };
-static int g_sig_ndeny, g_sig_nallow = 12;
+static int g_sig_ndeny, g_sig_nallow = 14;
 static void door_target_send(void);
 /* malcut <end ms, 0 = whole clip> <force> <from s> <pills>: the avatar's healing, see mal_avatar_tick */
 static unsigned g_mal_cut = 6000;
 static float g_mal_seek = 0.3f;
 static int g_mal_pills = 2;
 static int g_mal_force = 1;
+static int g_keeppkg;
 static int sig_listed(const unsigned *l, int n, unsigned h);
 static int patch_iat(HMODULE m)
 {
@@ -1960,6 +1963,8 @@ static void native_cmd(const char *ln)
         int *nl = al ? &g_sig_nallow : &g_sig_ndeny;
         if (!sig_listed(l, *nl, (unsigned)a) && *nl < 32) l[(*nl)++] = (unsigned)a;
         logf_("%s %08lx (%d listed)", al ? "sigallow" : "sigdeny", a, *nl);
+    } else if (sscanf(ln, "keeppkg %d", &g_keeppkg) == 1) {
+        logf_("keeppkg: %d", g_keeppkg);
     } else if (!strncmp(ln, "avms ", 5)) {
         /* avms <clip name> <layer> <force> <from s>: play a move state on the avatar (research) */
         char nm[96]; int ly = 0, fo = 1; float fr = 0.0f;
@@ -6809,28 +6814,79 @@ static void avatar_ms(const char *name, int layer, int force, float from)
     logf_("avms %s -> %x layer %d force %d from %.2f%s", name, id, layer, force, from, ac ? "" : " (no avatar)");
     if (ac && id >= 0) ((void (__attribute__((thiscall)) *)(void *, int, int, int, float))(g_base + 0x51F500))(ac, id, layer, force, from);
 }
-/* The malaria clips (4f6, 4f7, 4f9) belong to the animation package "malaria" (CAnimationPackageResource), which the game
- * unloads when our own player's attack is over: the avatar then stood through the peer's attack, or kept its hands empty. So
- * we hold a reference and a load count of our own. FUN_100788e0(manager, &handle, &id) finds or creates the package (+1 reference) */
-static void mal_keep_package(void)
+/* The clips of a package, from the clip trees of all move states (manager [[Dunia+16055F4]+0xE3E0], objects +0x38, count +0x3C;
+ * first node +0x10, next list +0x1C; node: next +8, clip node or sub list +0x10; clip node (vtables E36AE8, E37938): clip id
+ * +0x38, package id +0x3C) */
+#define PKG_CLIPS 256
+static void pkg_walk(BYTE *n, unsigned pkg, unsigned *ids, int *cnt, int depth)
 {
-    static BYTE *pk;
-    static int done;
+    int guard, k;
+    for (guard = 0; n && guard < 512 && !IsBadReadPtr(n, 0x40); n = *(BYTE **)(n + 8), guard++) {
+        unsigned vt = *(unsigned *)n - (unsigned)g_base;
+        if (vt == 0xE36AE8 || vt == 0xE37938) {
+            unsigned id = *(unsigned *)(n + 0x38);
+            if (*(unsigned *)(n + 0x3C) != pkg) continue;
+            for (k = 0; k < *cnt && ids[k] != id; k++) ;
+            if (k == *cnt && *cnt < PKG_CLIPS) ids[(*cnt)++] = id;
+        } else if (depth < 12) pkg_walk(*(BYTE **)(n + 0x10), pkg, ids, cnt, depth + 1);
+    }
+}
+/* The campaign's dependency table does not list the clips of "multiplayer", so the package comes up empty: add them (the clip id
+ * is the hash of its file, all are in worlds.fat, 0.6 MB). Package vf+0x60 adds a child and loads it */
+static int pkg_fill(BYTE *pk, unsigned pkg, void *mgr)
+{
+    unsigned ids[PKG_CLIPS], n, i;
+    BYTE *g = *(BYTE **)(g_base + 0x16055F4), *m = g ? *(BYTE **)(g + 0xE3E0) : NULL, **o = m ? *(BYTE ***)(m + 0x38) : NULL;
+    int cnt = 0, k, added = 0;
+    if (!o || (n = *(unsigned *)(m + 0x3C)) > 8192 || IsBadReadPtr(o, n * 4)) return 0;
+    for (i = 0; i < n; i++) {
+        BYTE *alt;
+        if (!o[i] || IsBadReadPtr(o[i], 0x20)) continue;
+        pkg_walk(*(BYTE **)(o[i] + 0x10), pkg, ids, &cnt, 0);
+        alt = *(BYTE **)(o[i] + 0x1C);
+        if (alt && !IsBadReadPtr(alt, 0x20)) pkg_walk(*(BYTE **)(alt + 0x10), pkg, ids, &cnt, 0);
+    }
+    ((void *(*)(void))(g_base + 0x5A4A0))();                  /* type CAnimationResource, its factory key at FDF09C */
+    for (k = 0; k < cnt; k++) {
+        BYTE *c = ((BYTE *(__attribute__((thiscall)) *)(void *, unsigned *))(g_base + 0x298DB0))(mgr, &ids[k]);
+        if (!c) c = ((BYTE *(__attribute__((thiscall)) *)(void *, unsigned *, void *))(g_base + 0x298EC0))(mgr, &ids[k], (void *)(g_base + 0xFDF09C));
+        if (!c) continue;
+        ((void (__attribute__((thiscall)) *)(void *, void *))(*(void ***)pk)[0x60 / 4])(pk, c);
+        added++;
+    }
+    return added;
+}
+/* Animation packages (CAnimationPackageResource) the avatar needs and the campaign does not keep loaded:
+ * "malaria" (4f6, 4f7, 4f9): unloaded when our own player's attack is over; the avatar then stood through the peer's attack.
+ * "multiplayer": the third-person clips of multiplayer players (animation variable 0x0D = 1), never loaded in the campaign. A
+ * state without its clip has no length and never ends: that froze the avatar at the syringe.
+ * We hold a reference and a load count of our own. FUN_100788e0(manager, &handle, &id) finds or creates one (+1 reference) */
+static const struct { unsigned id; const char *name; } g_keep_pkg[] = { { 0xB2021990u, "malaria" }, { 0x451F1B25u, "multiplayer" } };
+static int g_keeppkg = 3;             /* keeppkg <bits>: which of them (before the avatar appears) */
+static void keep_packages(DWORD now)
+{
+    static BYTE *pk[2];
+    static int done[2];
     static DWORD lt;
-    DWORD now = GetTickCount();
-    unsigned id = 0xB2021990u;            /* CRC32 of "malaria" */
-    void *mgr = *(void **)(g_base + 0x1606294), *h[2] = { NULL, NULL };
+    void *mgr = *(void **)(g_base + 0x1606294);
+    int i;
     if (!mgr || now - lt < 500) return;
     lt = now;
-    /* looked up again each time: a load may have emptied the manager */
-    if (!pk || ((BYTE *(__attribute__((thiscall)) *)(void *, unsigned *))(g_base + 0x298DB0))(mgr, &id) != pk) {
-        ((void *(__attribute__((thiscall)) *)(void *, void **, unsigned *))(g_base + 0x788E0))(mgr, h, &id);
-        done = 0;
-        if (!(pk = (BYTE *)h[0])) return;
-        ((void (__attribute__((thiscall)) *)(void *))(*(void ***)pk)[8 / 4])(pk);       /* load count + 1 */
-    }
-    if (!done && ((char (__attribute__((thiscall)) *)(void *))(*(void ***)pk)[0x18 / 4])(pk)) {
-        done = 1; logf_("mal: clip package loaded, %u clips", *(unsigned *)(pk + 0x2C));
+    for (i = 0; i < 2; i++) {
+        unsigned id = g_keep_pkg[i].id;
+        void *h[2] = { NULL, NULL };
+        if (!(g_keeppkg >> i & 1)) continue;
+        /* looked up again each time: a load may have emptied the manager */
+        if (!pk[i] || ((BYTE *(__attribute__((thiscall)) *)(void *, unsigned *))(g_base + 0x298DB0))(mgr, &id) != pk[i]) {
+            ((void *(__attribute__((thiscall)) *)(void *, void **, unsigned *))(g_base + 0x788E0))(mgr, h, &id);
+            done[i] = 0;
+            if (!(pk[i] = (BYTE *)h[0])) continue;
+            ((void (__attribute__((thiscall)) *)(void *))(*(void ***)pk[i])[8 / 4])(pk[i]);       /* load count + 1 */
+            if (!*(unsigned *)(pk[i] + 0x2C)) logf_("anim package %s was empty, %d clips added", g_keep_pkg[i].name, pkg_fill(pk[i], id, mgr));
+        }
+        if (!done[i] && ((char (__attribute__((thiscall)) *)(void *))(*(void ***)pk[i])[0x18 / 4])(pk[i])) {
+            done[i] = 1; logf_("anim package %s loaded, %u clips", g_keep_pkg[i].name, *(unsigned *)(pk[i] + 0x2C));
+        }
     }
 }
 static void mal_avatar_tick(DWORD now)
@@ -6841,7 +6897,7 @@ static void mal_avatar_tick(DWORD now)
     static int shown;
     BYTE *st = g_av_id ? pawn_state_by_id(g_av_id) : NULL, *pw;
     unsigned a = mal_anim(st);
-    if (g_av_id) mal_keep_package();
+    if (g_av_id) keep_packages(now);
     {
         void *hd = NULL;
         BYTE *obj = g_av_id ? entity_obj(g_av_id, &hd) : NULL;
