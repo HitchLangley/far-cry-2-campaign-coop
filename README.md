@@ -10,7 +10,7 @@ Maintained by [HitchLangley](https://github.com/HitchLangley). Started from
 [MortyRei/fc2-coop-probe](https://github.com/MortyRei/fc2-coop-probe) (initial import, MIT);
 everything after that is developed here, on the `main` branch.
 
-<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 45% overall; joining 85%, partner avatar 85%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 64 h of AI-assisted development, 912 game test runs, 119 commits."></p>
+<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 45% overall; joining 85%, partner avatar 85%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 66 h of AI-assisted development, 928 game test runs, 120 commits."></p>
 
 The percentages are the maintainer's estimates (missions and world state weigh more in the overall figure); redraw with `python tools/make_progress_svg.py`.
 
@@ -25,11 +25,12 @@ over Steam. The newest work (enemies, NPC fights) has not been run on two PCs ye
 | Partner avatar | Works: 19 looks (the twelve mercenaries and seven others), walking and running animations, heading, weapons with switch animations, shots, reloading, grenade throw, malaria attacks (falls to all fours, takes the pill, gets up), the syringe and wound healing, doors, map and GPS in the hand, each look with its own face and its own voice when wounded (you hear your own shouts too) |
 | Player hits | Works: a hit on the other player's avatar damages that player |
 | Vehicles | Works on one PC: both players in one car, seats with animations |
+| Death and revive | New, tested on one PC: a player at zero health falls to all fours instead of dying; the partner holds E beside them for 3.5 s to lift them. Nobody comes in time (40, 25, then 15 s): they wake up in the nearest open safe house. Both down: the host's game over, and loading a save takes both back |
 | Time of day | Synced from the host |
 | NPCs | The host runs all NPCs; the joiner shows them as puppets: movement, idle actions (sitting, smoking), mounted guns. Fights are rough (see issues) |
 | Enemies attacking the joiner | On by default since 2027-01-02 (`avai 0` on the host turns it off; needs the patched entity library): host NPCs shoot the joiner and the hits take the joiner's health, at outposts and in towns (the town alarm is shared: whoever breaks the ceasefire, both players are hunted, and NPCs nearer the joiner fight the joiner) |
 | Missions | First steps, one faction mission tested on one PC (accepted and completed by script commands, not played through): the host runs the mission; the joiner gets the same mission, objective, popups, map markers and mission layers, can ask the host to take a mission on offer, and both share one diamond wallet |
-| Not synced yet | Story missions asked for by the joiner, reputation, scripted scenes, pickups and other world state, death and revive, alarms at outposts (town alarms are synced) |
+| Not synced yet | Story missions asked for by the joiner, reputation, scripted scenes, pickups and other world state, alarms at outposts (town alarms are synced) |
 
 Known problems are tracked in [Issues](https://github.com/HitchLangley/far-cry-2-campaign-coop/issues).
 
@@ -71,9 +72,14 @@ between two PCs on different networks over Steam.
 - **Grenade throws and doors** play on the avatar; a door opens for both. One PC.
 - **Reloading** (magazines and shell by shell) **, malaria attacks with the pill, the syringe and wound healing** play on the avatar. One PC.
 - **The other player's arrow on the map**: the host's arrow is green, the joiner's yellow (a new map icon built from
-  the game's own arrow). Two PCs.
+  the game's own arrow). Two PCs; fixed since then for the two larger map scales and for both players looking at the
+  map at once (one PC).
 - **Vehicles**: a car driven by one player moves for the other; the avatar gets in, drives and gets out with the
   game's animations; two players in one car. One PC.
+
+- **Downed and revive** (`downed 0` turns it off): a player at zero health collapses to all fours on both screens and a
+  timer runs. The partner stands within 3 m and holds E for 3.5 s; the player gets up with 40% health. See the table
+  above for what happens when nobody comes or both are down. One PC.
 
 ### The world and NPCs
 - **Time of day** follows the host.

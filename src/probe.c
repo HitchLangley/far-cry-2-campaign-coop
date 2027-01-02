@@ -591,6 +591,9 @@ static int g_missync;
 static int *mis_wallet(void);
 static void skin_set(const char *n);
 static void vkey_cmd(int key, int ms);
+static void dn_hurtme(int amount);
+static void dn_set(int on);
+static volatile LONG g_vk_key, g_vk_stage;
 static int g_voice, g_voicelog;
 static char g_beside[64];
 
@@ -1510,6 +1513,10 @@ static void native_cmd(const char *ln)
         g_voicelog = n; logf_("voicelog %d", n);
     } else if (sscanf(ln, "voice %d", &n) == 1) {
         g_voice = n; logf_("voice %d", n);
+    } else if (strncmp(ln, "downed ", 7) == 0) {
+        dn_set(atoi(ln + 7));
+    } else if (strncmp(ln, "hurtme ", 7) == 0) {
+        dn_hurtme(atoi(ln + 7));
     } else if (strncmp(ln, "vkey ", 5) == 0) {
         unsigned key = 0; int ms = 80;
         sscanf(ln + 5, "%x %d", &key, &ms); vkey_cmd(key, ms);
@@ -6391,6 +6398,12 @@ static void mk_place(BYTE *self, BYTE *mapobj, MapMk *m, void *h, BYTE *o, const
     ((eset3_t)(g_base + 0x4E01B0))(o, l[0], l[1], l[2] + *(float *)(self + 0xD0));
     ((eflush_t)(g_base + 0x4DD4F0))(o);
     ((eset3_t)(g_base + 0x4E01C0))(o, 0, 0, a);
+    {
+        /* draw order, every frame as the game does for its own arrow (FUN_106ee040 -> FUN_106eb590(graphic comp, icons below
+         * + 1)): without it our arrows lay under the icons and the paper of the two larger zoom modes */
+        void *gc = ((void *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(o, (void *)(g_base + 0xFDF1AC));
+        if (gc) ((void (__cdecl *)(void *, int))(g_base + 0x6EB590))(gc, m == g_mk ? 62 : 63);
+    }
     mk_show(m, o, 1);
 }
 static void map_place(BYTE *self)
@@ -6399,10 +6412,23 @@ static void map_place(BYTE *self)
     void *hm = NULL, *ha = NULL, *h0 = NULL, *h1 = NULL;
     BYTE *pm, *mo, *mapobj, *me, *av, *o0, *o1;
     float w[3], l[3], lp[3], pa[3], *ang, a;
-    g_map_seen = GetTickCount();
+    DWORD now0 = GetTickCount();
+    static BYTE *g_map_mine;
+    static DWORD g_map_mine_t;
     pm = hobj(*(BYTE **)(self + 0x110));
     mo = *(BYTE **)(self + 0x38);
     mapobj = mo && !IsBadReadPtr(mo, 0xC) ? hobj(*(BYTE **)(mo + 8)) : NULL;
+    if (mapobj) {
+        /* the other player's map: the avatar holds a GPS gadget of its own (avgps) while the peer looks at its map, with a
+         * map of its own. Both are updated every frame and pulled our arrows over from ours; only ours counts */
+        static BYTE *known[2];
+        unsigned long long mid = st_hid(*(BYTE **)(mo + 8));
+        int k = (g_av_gps && mid == g_av_gps) || (g_map_mine && g_map_mine != self && now0 - g_map_mine_t < 300);
+        if (known[k] != mapobj) { known[k] = mapobj; logf_("map: %s map %p, model %llu, zoom mode %d", k ? "the avatar's" : "our", self, mid, *(int *)(self + 0x138)); }
+        if (k) return;
+        g_map_mine = self; g_map_mine_t = now0;
+    }
+    g_map_seen = now0;
     me = entity_obj(g_net_id, &hm);
     av = g_av_id ? entity_obj(g_av_id, &ha) : NULL;
     o0 = g_mk[0].id ? entity_obj(g_mk[0].id, &h0) : NULL;
@@ -7008,8 +7034,10 @@ static int nsg_npc_drv(void *drv)
     for (i = 0; i < 64; i++) if (g_nagent[i].drv == drv && g_nagent[i].id) return 1;
     return 0;
 }
+static int dn_blocks(unsigned hash);
 static void __attribute__((thiscall)) sig_hook(void *drv, unsigned hash)
 {
+    if (drv && drv == g_sig_mydrv && dn_blocks(hash)) return;
     if (drv && (drv == g_sig_mydrv || g_siglog >= 2 || (g_siglog && drv == g_sig_avdrv) ||
                 ((g_siglog || (g_nresync && g_npc_role == 2)) && sig_watched(hash)) || nsg_npc_drv(drv))) {
         LONG i = InterlockedIncrement(&g_sig_w) - 1;
@@ -8570,6 +8598,268 @@ static void tgt_why(void)
 /* perf (on by default, `perf 0` off): time of each probe tick per frame (QueryPerformanceCounter) and the gap between
  * frames; every 10 s one line with the frame count, frames over 50 / 150 ms, the worst gap, and the probe's own worst
  * and average time per frame per tick; a gap over 300 ms is logged at once with what the probe spent in that frame */
+/* ---- downed and revived (DWN1) ----
+ * Every change of the player's health goes through FUN_10103f30 (thiscall health, float new, 3 args; the setter vf+0x10 of the
+ * health object *(counters comp FDF9A8 + 0x44): +0x10 health, +0x14 maximum). While the other player is there, a value of 0 or
+ * less for our player is not written: the player goes down instead. Down = the game's own malaria collapse (the other copy
+ * already shows it on the avatar), no damage, no pill or syringe. The partner within 3.2 m holds E for 3.5 s: up again with
+ * 40% health. Time over (40, 25, 15 s, the count starts again after 3 minutes on our feet): we wake up at the nearest open safe
+ * house of this map (its spawn point, from SavePoints.domino). Both down: the host's player really dies with the buddy rescue
+ * blocked, the game over page loads a save and RLD1 takes the joiner along. Without a partner the game's own death stays. */
+#define DWN_MAGIC 0x314E5744u      /* "DWN1" */
+#define DN_HOLD 3500
+typedef struct { unsigned magic; int state, left, help, done; } DwnPkt;   /* state 0 up, 1 down, 2 getting up; left ms; help: I am lifting you; done ms */
+static const struct { unsigned long long spawn, house; int world; float p[3]; } g_shouse[] = {
+#include "safehouses.h"
+};
+static int g_downed = 1;           /* downed 0|1 */
+static void *g_hpset_orig;
+static BYTE *volatile g_dn_hc;     /* our player's health object */
+static volatile int g_dn_state, g_dn_want, g_dn_die;
+static volatile int g_dn_pass;     /* our own pill signal may pass */
+static DWORD g_dn_at, g_dn_total, g_dn_up_at, g_dn_last, g_dn_help_t, g_dn_done, g_dn_both_t;
+static int g_dn_count, g_dn_pills = -1;
+static DwnPkt g_dn_peer;
+static DWORD g_dn_peer_t;
+static float g_dn_pin[3];
+static DWORD g_dn_pin_t;
+static int g_dn_blocked;          /* the buddy rescue is blocked for the death of both */
+static int g_dn_house;            /* 1 + the safe house to go to after getting up */
+static int dn_partner(void)
+{
+    return g_downed && g_ns && g_ns != INVALID_SOCKET && g_net_rx && !g_peer_bye && GetTickCount() - g_net_lastrx < 8000 && g_av_id;
+}
+static int dn_peer_state(void) { return g_dn_peer_t && (int)(GetTickCount() - g_dn_peer_t) < 3000 ? g_dn_peer.state : 0; }
+static void __attribute__((thiscall)) hpset_hook(BYTE *hc, float v, int a, int b, void *c)
+{
+    if (hc == g_dn_hc && !g_dn_die) {
+        if (g_dn_state || g_dn_want) { if (!(v >= *(float *)(hc + 0x10))) return; }
+        else if (!(v > 0.0f) && dn_partner()) { g_dn_want = 1; v = *(float *)(hc + 0x14) * 0.25f; }
+    }
+    ((void (__attribute__((thiscall)) *)(BYTE *, float, int, int, void *))g_hpset_orig)(hc, v, a, b, c);
+}
+/* called from the signal hook: pill, syringe and wound healing of our player do nothing while it lies */
+static int dn_blocks(unsigned hash)
+{
+    return g_dn_state == 1 && !g_dn_pass && (hash == 0x7C95F3D8u || hash == 0x7C18F540u || hash == 0xDDEB2BBFu);
+}
+static BYTE *dn_counters(BYTE *me)
+{
+    typedef void *(__attribute__((thiscall)) *gcomp_t)(void *ent, void *key);
+    BYTE *cc = ((gcomp_t)(g_base + 0x4E2CC0))(me, (void *)(g_base + 0xFDF9A8));
+    return cc && !IsBadReadPtr(cc, 0xF4) ? cc : NULL;
+}
+static void dn_sethp(float part)
+{
+    unsigned why = 0x59F2984Fu;
+    BYTE *hc = g_dn_hc;
+    if (hc && g_hpset_orig) ((void (__attribute__((thiscall)) *)(BYTE *, float, int, int, void *))g_hpset_orig)(hc, *(float *)(hc + 0x14) * part, -1, -1, &why);
+}
+static void dn_send(void)
+{
+    extern int dn_helping(void);
+    DwnPkt k = { DWN_MAGIC, g_dn_state, g_dn_state == 1 ? (int)(g_dn_total - (GetTickCount() - g_dn_at)) : 0, dn_helping(), (int)g_dn_done };
+    sendto(g_ns, (char *)&k, sizeof k, 0, (struct sockaddr *)&g_peer, sizeof g_peer);
+}
+static int key_down(int scan, int vk)
+{
+    DWORD pid = 0;
+    if (g_vk_stage && g_vk_key == scan) return 1;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId() && (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+static float dn_peer_dist(void)
+{
+    void *h = NULL;
+    BYTE *me = g_net_id ? entity_obj(g_net_id, &h) : NULL;
+    float d[3];
+    int i;
+    if (h) (*(int *)((BYTE *)h + 8))--;
+    if (!me) return 999;
+    for (i = 0; i < 3; i++) d[i] = *(float *)(me + 0x60 + 4 * i) - g_remote.pos[i];
+    return sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+}
+int dn_helping(void)
+{
+    return !g_dn_state && dn_peer_state() == 1 && dn_peer_dist() < 3.2f && key_down(0x12, 'E');
+}
+static void dn_rx(const DwnPkt *k)
+{
+    int was = dn_peer_state();
+    DWORD now = GetTickCount();
+    g_dn_peer = *k; g_dn_peer_t = now | 1;
+    if (k->state != was) {
+        logf_("downed: the other player %s", k->state == 1 ? "is down" : k->state == 2 ? "gets up" : "is on its feet");
+        if (k->state == 1) notice_player(g_peer_nick, L"ранен! Подойдите и удерживайте E");
+    }
+    if (g_dn_state == 1 && k->help) {
+        if (g_dn_help_t && now - g_dn_help_t < 400) g_dn_done += now - g_dn_help_t;
+        else { logf_("downed: the partner lifts us"); notice_w(L"Напарник вас поднимает"); }
+        g_dn_help_t = now | 1;
+    }
+}
+static void dn_move(float x, float y, float z)
+{
+    void *h = NULL;
+    BYTE *me = entity_obj(g_net_id, &h);
+    if (h) (*(int *)((BYTE *)h + 8))--;
+    if (!g_bodymat || IsBadWritePtr(g_bodymat, 0x40) || *(unsigned *)g_body != (unsigned)(g_base + RVA_BODY_VTABLE)) return;
+    *(float *)(g_bodymat + 0x30) = x; *(float *)(g_bodymat + 0x34) = y; *(float *)(g_bodymat + 0x38) = z;
+    if (me) { *(float *)(me + 0x60) = x; *(float *)(me + 0x64) = y; *(float *)(me + 0x68) = z; }
+}
+/* the nearest safe house of this map: an open one, or any when none is open */
+static int dn_house(const float *p)
+{
+    int i, pass, best = -1, world;
+    BYTE *m = mis_mgr();
+    world = m && *(int *)(m + 0x40) > 1 ? 2 : 1;
+    for (pass = 0; pass < 2 && best < 0; pass++) {
+        float bd = 1e12f;
+        for (i = 0; i < (int)(sizeof g_shouse / sizeof *g_shouse); i++) {
+            float dx = g_shouse[i].p[0] - p[0], dy = g_shouse[i].p[1] - p[1], d = dx * dx + dy * dy;
+            if (g_shouse[i].world != world || d >= bd) continue;
+            if (!pass) {
+                char code[160], out[16];
+                snprintf(code, sizeof code, "__out = tostring(CFCXRegionManager_GetInstance():IsSafeHouseLocked('%llu'))", g_shouse[i].house);
+                lua_eval(code, out, sizeof out);
+                if (strcmp(out, "0")) continue;
+            }
+            bd = d; best = i;
+        }
+        logf_("downed: nearest %s safe house in world %d: %d, %.0f m", pass ? "(any)" : "open", world, best, best < 0 ? 0 : sqrtf(bd));
+    }
+    return best;
+}
+static void dn_get_up(DWORD now, float part)
+{
+    g_dn_state = 2; g_dn_up_at = now | 1; g_dn_done = 0;
+    dn_sethp(part);
+}
+static void dn_tick(DWORD now)
+{
+    static const BYTE pro[9] = { 0xF3, 0x0F, 0x10, 0x4C, 0x24, 0x04, 0x83, 0xEC, 0x50 };
+    static DWORD fall_t, pill_t, tell_t, near_t;
+    void *h = NULL;
+    BYTE *me, *cc, *st;
+    unsigned an;
+    char out[64];
+    if (!g_hpset_orig && g_base && g_ns && g_ns != INVALID_SOCKET) {
+        if (memcmp(g_base + 0x103F30, pro, sizeof pro)) { logf_("downed: unexpected code at 103F30, off"); g_hpset_orig = (void *)1; g_downed = 0; }
+        else { g_hpset_orig = make_detour(g_base + 0x103F30, 9, (void *)hpset_hook, 1); logf_("downed: health setter hook on 103F30 installed"); }
+    }
+    me = player_ready(g_net_id) ? entity_obj(g_net_id, &h) : NULL;
+    if (h) (*(int *)((BYTE *)h + 8))--;
+    cc = me ? dn_counters(me) : NULL;
+    if (!cc) {     /* loading, menu, dead: a new start */
+        if (g_dn_hc || g_dn_state) logf_("downed: our player is gone, state %d ends", g_dn_state);
+        g_dn_hc = NULL; g_dn_state = g_dn_want = g_dn_die = 0; g_dn_both_t = g_dn_pin_t = 0; g_dn_house = 0; g_dn_pills = -1;
+        return;
+    }
+    g_dn_hc = *(BYTE **)(cc + 0x44);
+    if (g_dn_blocked && !g_dn_die) { g_dn_blocked = 0; lua_eval("UnblockBuddyRescue() __out = 'ok'", out, sizeof out); logf_("downed: loaded, buddy rescue free again: %s", out); }
+    if (!g_ns || g_ns == INVALID_SOCKET || !g_downed || (!g_dn_state && !g_dn_want && !g_dn_peer_t && !dn_partner())) return;
+    st = pawn_state_of(me); an = mal_anim(st);
+    if (g_dn_want) {
+        static const DWORD bleed[3] = { 40000, 25000, 15000 };
+        if (now - g_dn_last > 180000) g_dn_count = 0;
+        g_dn_total = bleed[g_dn_count < 2 ? g_dn_count : 2]; g_dn_count++;
+        g_dn_state = 1; g_dn_want = 0; g_dn_at = now; g_dn_done = 0; g_dn_help_t = 0; fall_t = 0; tell_t = 0; g_dn_both_t = 0;
+        logf_("downed: we are down (time %u), %lu s to be lifted", g_dn_count, g_dn_total / 1000);
+        dn_send();
+    }
+    if (g_dn_state == 1) {
+        if (!an && !g_dn_die && now - fall_t > 2500) { fall_t = now; lua_eval("Game:ForceMalaria(1,0) __out = 'ok'", out, sizeof out); logf_("downed: collapse asked for: %s", out); }
+        if (!dn_partner()) { logf_("downed: the partner is gone, up again"); dn_get_up(now, 0.25f); }
+        else if (dn_peer_state() == 1) {
+            /* both are down: the timers stop; the host dies for both after 2.5 s */
+            g_dn_at = now - (g_dn_total - 5000);
+            if (!g_dn_both_t) { g_dn_both_t = now | 1; logf_("downed: both are down"); notice_w(L"Оба ранены: загрузка последнего сохранения"); }
+            else if (g_npc_role == 1 && !g_dn_die && now - g_dn_both_t > 2500) {
+                logf_("downed: both down, the host's player dies");
+                lua_eval("BlockBuddyRescue() __out = 'ok'", out, sizeof out);
+                g_dn_die = g_dn_blocked = 1;
+                dn_sethp(0.0f);
+            }
+        } else if (g_dn_done >= DN_HOLD) { logf_("downed: lifted by the partner after %lu s", (now - g_dn_at) / 1000); notice_w(L"Напарник вас поднял"); dn_get_up(now, 0.4f); }
+        else if (now - g_dn_at >= g_dn_total && !(g_dn_help_t && (int)(now - g_dn_help_t) < 400)) {
+            int i = dn_house((float *)(me + 0x60));
+            if (i >= 0) {
+                memcpy(g_dn_pin, g_shouse[i].p, sizeof g_dn_pin); g_dn_pin[2] += 0.3f; g_dn_house = i + 1; g_dn_pin_t = 0;
+                logf_("downed: nobody came, to the safe house (%.1f %.1f %.1f) once we stand", g_dn_pin[0], g_dn_pin[1], g_dn_pin[2]);
+            }
+            dn_get_up(now, 1.0f);
+        } else if (now - tell_t > 5000 && !(g_dn_help_t && (int)(now - g_dn_help_t) < 1500)) {
+            wchar_t t[120];
+            tell_t = now;
+            _snwprintf(t, 119, L"Вы ранены. Ждите напарника: %lu с", (g_dn_total - (now - g_dn_at) + 500) / 1000); t[119] = 0;
+            notice_w(t);
+        }
+    }
+    if (g_dn_state == 2) {
+        /* out of the collapse the game's own way: the pill (the looped state takes it). It costs none of the player's pills */
+        BYTE *pw;
+        if (g_dn_house && !an && now - g_dn_up_at > 1000) {
+            /* only now: the collapse holds the camera, moved earlier it stayed where we fell. The game's own teleport of the
+             * mission scripts; if it does not take us there, our body is moved by hand */
+            float dx = *(float *)(me + 0x60) - g_dn_pin[0], dy = *(float *)(me + 0x64) - g_dn_pin[1];
+            int there = dx * dx + dy * dy < 100.0f;
+            if (!g_dn_pin_t) {
+                char code[160];
+                g_dn_pin_t = now | 1;
+                snprintf(code, sizeof code, "TeleportEntity(tostring(GetLocalPlayerId()), '%llu') __out = 'ok'", g_shouse[g_dn_house - 1].spawn);
+                lua_eval(code, out, sizeof out);
+                logf_("downed: teleport to the safe house: %s", out);
+                notice_w(L"Никто не помог: вы очнулись в убежище");
+            } else if (now - g_dn_pin_t > 1500) {
+                if (!there && now - g_dn_pin_t < 5000) { static DWORD lg; if (now - lg > 6000) { lg = now; logf_("downed: still %.0f m away, moved by hand", sqrtf(dx * dx + dy * dy)); } dn_move(g_dn_pin[0], g_dn_pin[1], g_dn_pin[2]); }
+                else if (there || now - g_dn_pin_t > 5000) { logf_("downed: at the safe house: %s", there ? "yes" : "NO"); g_dn_house = 0; g_dn_pin_t = 0; }
+            }
+        }
+        if (an == ANIM_MAL_IN) { }
+        else if (an == ANIM_MAL_LOOP && now - pill_t > 1500 && (pw = pawn_comp_of(g_net_id))) {
+            pill_t = now;
+            if (g_dn_pills < 0) g_dn_pills = *(int *)(cc + 0xF0);
+            if (*(int *)(cc + 0xF0) < 2) *(int *)(cc + 0xF0) = 2;
+            g_dn_pass = 1; pawn_state_event(pw, SIG_MAL_PILL); g_dn_pass = 0;
+            logf_("downed: getting up (pills %d)", g_dn_pills);
+        } else if (!an && now - g_dn_up_at > 1000 && !g_dn_house) {
+            if (g_dn_pills >= 0) { logf_("downed: pills %d -> %d as before", *(int *)(cc + 0xF0), g_dn_pills); *(int *)(cc + 0xF0) = g_dn_pills; g_dn_pills = -1; }
+            g_dn_state = 0; g_dn_last = now;
+            logf_("downed: on our feet again after %lu ms", now - g_dn_up_at);
+            dn_send();
+        }
+    }
+    /* the partner's side: what to press, when close enough */
+    if (dn_peer_state() == 1 && !g_dn_state) {
+        float d = dn_peer_dist();
+        static int lifting;
+        int l = dn_helping();
+        if (l && !lifting) { notice_w(L"Поднимаете напарника: удерживайте E"); logf_("downed: we lift the other player"); }
+        else if (!l && d < 3.2f && now - near_t > 4000) { near_t = now; notice_w(L"Удерживайте E, чтобы поднять напарника"); }
+        lifting = l;
+    }
+    {
+        static DWORD sent;
+        if (now - sent >= (g_dn_state || dn_peer_state() ? 100u : 1000u)) { sent = now; dn_send(); }
+    }
+}
+static void dn_set(int on) { g_downed = on; logf_("downed: %s", on ? "on" : "off"); }
+/* downed test: one bullet hit of the given amount on our own player */
+static void dn_hurtme(int amount)
+{
+    HitPkt k;
+    void *h = NULL;
+    BYTE *me = entity_obj(g_net_id, &h);
+    if (h) (*(int *)((BYTE *)h + 8))--;
+    if (!me || !g_st_orig[1]) { logf_("hurtme: no player"); return; }
+    memset(&k, 0, sizeof k);
+    k.type = 3; k.amount = amount; k.flags = 1; k.part = 0xAB3FB98Au; k.subvt = 0xE119A4; memcpy(k.pos, me + 0x60, 12); k.pos[2] += 1.2f;
+    {
+        static const unsigned tail[8] = { 0x72B28CED, 8, 0x3F18F79E, 0xBF4C83CA, 0xBD8D049B, 0x42340000, 8, 0xA2D12CBB };   /* of a real hit */
+        memcpy(k.tail, tail, sizeof k.tail < sizeof tail ? sizeof k.tail : sizeof tail);
+    }
+    st_deliver(&k, me, g_st_orig[1], g_av_id);
+}
 static const char *g_pt_name[13] = { "av", "rld", "hp", "map", "notice", "world", "npchost", "hit", "dumpd", "npcjoin", "veh", "sig", "door" };
 static double g_pt_cur[13], g_pt_max[13], g_pt_sum[13], g_pt_qpf;
 static unsigned g_pf_n, g_pf_50, g_pf_150;
@@ -8699,6 +8989,7 @@ static void net_tick(void)
         if (r == 16 && rb.magic == 0x314D4C41u) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr && g_npc_role == 1 && g_almsync) { if (!g_alm_pending) logf_("almsync: the joiner's town is alarmed"); g_alm_pending = GetTickCount() | 1; alm_set(*(unsigned long long *)((BYTE *)&rb + 8)); } continue; }
         if (r == (int)sizeof(NpcHitPkt) && rb.magic == NHIT_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) npc_hit_apply((const NpcHitPkt *)&rb); continue; }
         if (r == (int)sizeof(BrkPkt) && rb.magic == BRK_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) brk_rx((const BrkPkt *)&rb); continue; }
+        if (r == (int)sizeof(DwnPkt) && rb.magic == DWN_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) dn_rx((const DwnPkt *)&rb); continue; }
         if (r == (int)sizeof(SknPkt) && rb.magic == SKN_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) skin_rx((const SknPkt *)&rb); continue; }
         if (r > 4 && r < 68 && rb.magic == NAM_MAGIC) {
             /* only while the peer's game is really there: after it left, its relay keeps sending the name for ~20 s and
@@ -8849,6 +9140,7 @@ static void net_tick(void)
     PT(11, sig_tick(now));
     skin_tick(now);
     voice_tick(now);
+    dn_tick(now);
     PT(12, door_tick(now));
     mis_tick(now);
     ac_tick(now);
@@ -9294,7 +9586,7 @@ static FARPROC g_real;
 static void *g_vk_dev;
 static HRESULT (WINAPI *o_did_state)(void *, DWORD, void *), (WINAPI *o_did_data)(void *, DWORD, DWORD *, DWORD *, DWORD);
 static HRESULT (WINAPI *o_di_create)(void *, const GUID *, void **, void *);
-static volatile LONG g_vk_key, g_vk_stage, g_vk_ns, g_vk_nd;   /* stage 1: press to report, 2: held, 3: release to report */
+static volatile LONG g_vk_ns, g_vk_nd;   /* stage 1: press to report, 2: held, 3: release to report */
 static DWORD g_vk_until;
 static void vkey_cmd(int key, int ms)
 {

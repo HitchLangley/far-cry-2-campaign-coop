@@ -30,6 +30,8 @@ host's `coop_auto.txt` (`worldsync join;...` for the joiner); `start-coop` adds 
 | `vkey <DIK code, hex> [ms]` | test: press a key inside the game even when its window is in the background; needs a file `coop_vkeys.txt` next to the probe at start |
 | `voice 0\|1\|2` | shouts when wounded: off, the other player's avatar only, our own player too (default 2; on the host the avatar needs `avai 1`). `voicelog 1\|2` logs it |
 | `beside <archetype> <right> <back>` | test: spawn an archetype next to the avatar, facing us, to compare looks in the same light |
+| `downed 0\|1` | falling instead of dying, and lifting the partner with E (default 1) |
+| `hurtme <amount>` | test: our player takes a hit from the avatar |
 | `hitsync 0\|1` | hit sync between players and NPCs (default 1) |
 | `vehsync 0\|1` | vehicle sync (default 1) |
 | `sigsync 0\|1`, `doorsync 0\|1` | replay of the other player's grenade throw and doors |

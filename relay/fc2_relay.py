@@ -558,7 +558,8 @@ def main():
     batch, last_flush = [], time.time()
     kinds = {}  # game datagrams per kind (first 4 bytes, the probe's packet magic) since the last stats line
     last_ka = last_heard = last_stat = time.time()
-    last_name = 0.0
+    last_name = last_ping = 0.0
+    pings = []  # round trips to the other relay in ms since the last stats line
     t0, peer_alive = time.time(), False
     try:
         while not a.seconds or time.time() - t0 < a.seconds:
@@ -606,9 +607,16 @@ def main():
                             stats["to_game"] += 1
                         except OSError:
                             pass
+                elif d[:2] == b"pi" and len(d) == 10:      # ping: back at once; older relays ignore it
+                    tr.send(1, b"po" + d[2:])
+                elif d[:2] == b"po" and len(d) == 10:
+                    pings.append((time.perf_counter_ns() - int.from_bytes(d[2:], "little")) / 1e6)
                 elif d == b"bye":
                     log("peer said goodbye")
                     peer_alive = False
+            if now - last_ping >= 1 and tr.ready():
+                tr.send(1, b"pi" + time.perf_counter_ns().to_bytes(8, "little"))
+                last_ping = now
             if now - last_ka >= KEEPALIVE_S and tr.ready():
                 tr.send(1, b"ka", reliable=True)
                 last_ka = now
@@ -626,8 +634,10 @@ def main():
             if now - last_stat >= 5:
                 last_stat = now
                 log("stats " + " ".join("%s=%d" % kv for kv in stats.items()) + " peer=%s" % ("up" if peer_alive else "down") +
+                    (" ping=%d/%d/%d ms (min/mean/max)" % (min(pings), sum(pings) / len(pings), max(pings)) if pings else "") +
                     " | game datagrams by kind: " + " ".join("%s=%d" % kv for kv in sorted(kinds.items(), key=lambda x: -x[1])))
                 kinds = {}
+                pings = []
             time.sleep(0.002)
     except KeyboardInterrupt:
         pass

@@ -17,9 +17,9 @@ AREAS = [
     ('Missions and story', 15, 3),
 ]
 STATS = [
-    ('64 h', 'AI-assisted development'),
-    ('912', 'game test runs (92 h)'),
-    ('119', 'commits'),
+    ('66 h', 'AI-assisted development'),
+    ('928', 'game test runs (93 h)'),
+    ('120', 'commits'),
     ('23', 'days of work sessions'),
 ]
 
