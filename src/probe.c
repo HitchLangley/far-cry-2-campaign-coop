@@ -397,8 +397,8 @@ static unsigned g_sig_deny[32], g_sig_allow[32] = {
 static int g_sig_ndeny, g_sig_nallow = 12;
 static void door_target_send(void);
 /* malcut <end ms, 0 = whole clip> <force> <from s> <pills>: the avatar's healing, see mal_avatar_tick */
-static unsigned g_mal_cut = 5400;
-static float g_mal_seek = 0.9f;
+static unsigned g_mal_cut = 6000;
+static float g_mal_seek = 0.3f;
 static int g_mal_pills = 2;
 static int g_mal_force = 1;
 static int sig_listed(const unsigned *l, int n, unsigned h);
@@ -6124,6 +6124,34 @@ static void __attribute__((thiscall)) map_hook(BYTE *self, void *dt)
     ((void (__attribute__((thiscall)) *)(void *, void *))g_map_orig)(self, dt);
     if (!g_quitting) map_place(self);
 }
+/* FUN_10553470 (link component +0x78 of an entity that leaves the world) unlinks its children until none is left, each with
+ * FUN_104e01d0. That does nothing for a child that is no longer in the world or has lost its link flag (+0x70 & 0x400): our
+ * arrow on the map model. The game then hung for good while loading a save. Such children are taken off the list here first */
+static void *g_unlink_orig;
+static void __fastcall unlink_hook(BYTE *lk)
+{
+    BYTE **ch = *(BYTE ***)(lk + 0x2C);
+    unsigned i, j, n = *(unsigned *)(lk + 0x30);
+    for (i = j = 0; i < n && ch; i++) {
+        BYTE *c = *(BYTE **)(ch[i] + 0xC), *o = NULL;
+        void *hd = NULL;
+        unsigned long long id = c ? *(unsigned long long *)(c + 8) : 0;
+        if (c) o = entity_obj(id, &hd);
+        if (o) ((eflush_t)(g_base + 0x4DD4F0))(o);
+        if (hd) (*(int *)((BYTE *)hd + 8))--;
+        if (o && *(unsigned *)(o + 0x70) & 0x400) ch[j++] = ch[i];
+        else logf_("unlink: child %llu (%s) taken off the list, the game would wait for it forever", id, o ? "no link flag" : "gone");
+    }
+    if (j < n && ch) *(unsigned *)(lk + 0x30) = j;
+    ((void (__fastcall *)(BYTE *))g_unlink_orig)(lk);
+}
+static void unlink_install(void)
+{
+    static const BYTE pro[12] = { 0x53, 0x55, 0x56, 0x8B, 0xF1, 0x80, 0xBE, 0xC6, 0, 0, 0, 0 };
+    if (g_unlink_orig) return;
+    if (memcmp(g_base + 0x553470, pro, sizeof pro)) { logf_("unlink: unexpected bytes at 553470, no hook"); return; }
+    g_unlink_orig = make_detour(g_base + 0x553470, 5, (void *)unlink_hook, 1);
+}
 /* main thread: hook once, spawn our arrows while the map is in use, hide them when the map is put away */
 static void map_tick(DWORD now)
 {
@@ -6147,7 +6175,7 @@ static void map_tick(DWORD now)
             void *hd = NULL;
             BYTE *o = entity_obj(m->id, &hd);
             if (hd) (*(int *)((BYTE *)hd + 8))--;
-            if (!o) { logf_("map: our arrow %llu is gone (a load?)", m->id); m->id = 0; m->parent = NULL; }
+            if (!o) { logf_("map: our arrow %llu is gone (a load?)", m->id); m->id = 0; m->parent = NULL; g_map_seen = 0; }   /* not again before the map is drawn */
         }
         if (m->id && ((k == 0 && g_mk_respawn) || !want)) {
             char code[96], out[32];
@@ -6717,9 +6745,10 @@ static void sig_push(unsigned h, DWORD now)
 /* ---- malaria attack on the avatar. The third-person clips are longer than the player's (15.5 s each against 8.2 s down
  * and 5.3 s healing), so falling ends at 6.8 s, on all fours. The state after it (all fours, looped) is the only one that
  * takes the pill: a pill that comes earlier waits for it. Both healing clips (ground 4fa, standing arms 4f9) have four
- * variants chosen by animation variable 0x4E == 3, 2, 1 or anything else. It is 0 on the avatar, 4 on a player: the "else"
+ * variants chosen by animation variable 0x4E, the number of pills left (D+6A6F10): 3, 2, 1 or anything else. 0 on the avatar: the "else"
  * ground clip is 15.5 s of an empty bottle (stands, falls, shakes it, falls over). 1 (6.47 s), 2 and 3 (6.3 s) take the pill:
- * all fours, one knee, hand to the mouth, up. Started at 0.9 s it ends with the player's. ---- */
+ * all fours, one knee, hand to the mouth, up. An event of the clip between 0.3 and 0.6 s puts the
+ * bottle into the hand, so it starts at 0.3 s (from 0.9 s the hand was empty) and is over 0.7 s after the player's. ---- */
 #define SIG_MAL_PILL 0x7C95F3D8u
 #define SIG_MAL_ATTACK 0x34860AD4u
 #define SIG_MAL_OVER 0x3774F289u      /* ours, not the game's: the peer is out of its attack, with a pill or without */
@@ -6780,21 +6809,45 @@ static void avatar_ms(const char *name, int layer, int force, float from)
     logf_("avms %s -> %x layer %d force %d from %.2f%s", name, id, layer, force, from, ac ? "" : " (no avatar)");
     if (ac && id >= 0) ((void (__attribute__((thiscall)) *)(void *, int, int, int, float))(g_base + 0x51F500))(ac, id, layer, force, from);
 }
+/* The malaria clips (4f6, 4f7, 4f9) belong to the animation package "malaria" (CAnimationPackageResource), which the game
+ * unloads when our own player's attack is over: the avatar then stood through the peer's attack, or kept its hands empty. So
+ * we hold a reference and a load count of our own. FUN_100788e0(manager, &handle, &id) finds or creates the package (+1 reference) */
+static void mal_keep_package(void)
+{
+    static BYTE *pk;
+    static int done;
+    static DWORD lt;
+    DWORD now = GetTickCount();
+    unsigned id = 0xB2021990u;            /* CRC32 of "malaria" */
+    void *mgr = *(void **)(g_base + 0x1606294), *h[2] = { NULL, NULL };
+    if (!mgr || now - lt < 500) return;
+    lt = now;
+    /* looked up again each time: a load may have emptied the manager */
+    if (!pk || ((BYTE *(__attribute__((thiscall)) *)(void *, unsigned *))(g_base + 0x298DB0))(mgr, &id) != pk) {
+        ((void *(__attribute__((thiscall)) *)(void *, void **, unsigned *))(g_base + 0x788E0))(mgr, h, &id);
+        done = 0;
+        if (!(pk = (BYTE *)h[0])) return;
+        ((void (__attribute__((thiscall)) *)(void *))(*(void ***)pk)[8 / 4])(pk);       /* load count + 1 */
+    }
+    if (!done && ((char (__attribute__((thiscall)) *)(void *))(*(void ***)pk)[0x18 / 4])(pk)) {
+        done = 1; logf_("mal: clip package loaded, %u clips", *(unsigned *)(pk + 0x2C));
+    }
+}
 static void mal_avatar_tick(DWORD now)
 {
     static BYTE *ls;
     static unsigned la;
-    static DWORD lt, back_t, hold_t;
+    static DWORD lt, back_t;
     static int shown;
     BYTE *st = g_av_id ? pawn_state_by_id(g_av_id) : NULL, *pw;
     unsigned a = mal_anim(st);
+    if (g_av_id) mal_keep_package();
     {
         void *hd = NULL;
         BYTE *obj = g_av_id ? entity_obj(g_av_id, &hd) : NULL;
         unsigned *v = obj ? npc_animvars(obj) : NULL;
         if (hd) (*(int *)((BYTE *)hd + 8))--;
-        /* only for the pill itself: the falling clip reads the same variable, and its "else" variant is gone once our own
-         * player has had an attack (the avatar then stood through the peer's) */
+        /* only for the pill itself: the falling clip reads the same variable */
         if (v) v[0x4E] = a == ANIM_MAL_HEAL || (g_mal_take_t && (int)(now - g_mal_take_t) < 7000) ? (unsigned)g_mal_pills : 0;
         if ((a == ANIM_MAL_IN && now - lt < 1000) || (g_mal_take_t && (int)(now - g_mal_take_t) >= 7000)) g_mal_take_t = 0;
     }
@@ -6803,8 +6856,7 @@ static void mal_avatar_tick(DWORD now)
         if (la && !a && st) back_t = now | 1;
         /* the body clip again, with the force flag and our start time. Falling lasts at least 7 s whatever clip it got its
          * length from (5.3 s seen), the cut at 6.8 s below ends it */
-        if (a == ANIM_MAL_LOOP) hold_t = now - 5000;
-        else if (a) {
+        if (a) {
             void *hd = NULL;
             BYTE *obj = entity_obj(g_av_id, &hd);
             if (hd) (*(int *)((BYTE *)hd + 8))--;
@@ -6822,31 +6874,17 @@ static void mal_avatar_tick(DWORD now)
         else if (obj && (int)(now - back_t) > 50) { mal_body_back(obj, g_mal_body, 0.0f); back_t = 0; }
     }
     {
-        /* the pill taken standing: none of that clip's variants plays any more once our own player has had an attack. Its state
-         * then has no length and never ends (empty hands for good), so it is ended here and the pill is taken on one knee: an
-         * attack with the pill already waiting */
-        static BYTE *ns;
-        static DWORD nt, kneel_t;
+        /* the pill taken standing without its clip (package not loaded): the state has no length and never ends, empty hands for
+         * good. So end it */
+        static DWORD nt;
         int none = st && !a && !IsBadReadPtr(st, 0x94) && *(unsigned *)st == (unsigned)(g_base + 0xF482C0)
                    && *(unsigned *)(st + 0x6C) == ANIM_MAL_STAND && *(float *)(st + 0x58) <= 0.0f;
-        if (!none) ns = NULL;
-        else if (ns != st) { ns = st; nt = now; }
-        else if (now - nt > 150) { state_finish(st); ns = NULL; kneel_t = now | 1; logf_("mal: no clip for the standing pill, the avatar kneels"); }
-        if (kneel_t && a) kneel_t = 0;
-        else if (kneel_t && (int)(now - kneel_t) > 1500) kneel_t = 0;
-        else if (kneel_t && !none && state_takes(st, SIG_MAL_ATTACK) && (pw = pawn_comp_of(g_av_id))) { kneel_t = 0; g_mal_pill_t = now | 1; pawn_state_event(pw, SIG_MAL_ATTACK); }
+        if (!none) nt = 0;
+        else if (!nt) nt = now | 1;
+        else if ((int)(now - nt) > 150) { state_finish(st); nt = 0; logf_("mal: no clip for the standing pill"); }
     }
     if (g_mal_pill_t && (int)(now - g_mal_pill_t) > 5000) g_mal_pill_t = 0;
     if (!a) { g_mal_over = 0; return; }
-    if (a == ANIM_MAL_LOOP && now - hold_t > 1700) {
-        /* on all fours until the pill: this part of the falling clip over and over. The loop's own clip (4f6) is gone as well
-         * once our player has had an attack, and the avatar got up on its knee too early */
-        void *hd = NULL;
-        BYTE *obj = entity_obj(g_av_id, &hd);
-        hold_t = now;
-        if (hd) (*(int *)((BYTE *)hd + 8))--;
-        if (obj) mal_body_back(obj, ms_id_of("pawn_generic_malaria_attack_in"), 5.0f);
-    }
     if (a == ANIM_MAL_IN) { if (now - lt > 6800 || g_mal_pill_t || g_mal_over) state_finish(st); }
     else if (a == ANIM_MAL_HEAL) {
         g_mal_pill_t = 0;
@@ -7000,6 +7038,7 @@ static void sig_tick(DWORD now)
 {
     static DWORD drv_t;
     if (!g_sig_orig) sig_install();
+    if (!g_unlink_orig) unlink_install();
     if (g_nmssync) { static int gi; if (!gi) { gi = 1; ms_guard_install(); } }
     if (now - drv_t > 500) {
         drv_t = now;
