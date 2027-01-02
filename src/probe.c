@@ -591,6 +591,11 @@ static int g_missync;
 static int *mis_wallet(void);
 static void skin_set(const char *n);
 static void vkey_cmd(int key, int ms);
+static int g_voice, g_voicelog;
+static char g_beside[64];
+
+static void beside_cmd(const char *arch, float right, float back);
+static void voice_hurt(int type, int amount);
 static int g_cflog;                  /* cflog 0|1: ceasefire research log (cf_tick) */
 static int g_almsync = 1;            /* almsync 0|1: the joiner's town alarm raises the host's (ALM1, cf_tick) */
 static DWORD g_alm_pending;           /* host: an ALM1 arrived and the host's town is not alarmed yet */
@@ -1499,6 +1504,12 @@ static void native_cmd(const char *ln)
         wchar_t w[160];
         if (MultiByteToWideChar(CP_UTF8, 0, ln + 7, -1, w, 160)) { w[159] = 0; notice_w(w); }
         logf_("notice: %s", ln + 7);
+    } else if (sscanf(ln, "beside %63s %f %f", g_beside, &fx, &fy) == 3) {
+        beside_cmd(g_beside, fx, fy);
+    } else if (sscanf(ln, "voicelog %d", &n) == 1) {
+        g_voicelog = n; logf_("voicelog %d", n);
+    } else if (sscanf(ln, "voice %d", &n) == 1) {
+        g_voice = n; logf_("voice %d", n);
     } else if (strncmp(ln, "vkey ", 5) == 0) {
         unsigned key = 0; int ms = 80;
         sscanf(ln + 5, "%x %d", &key, &ms); vkey_cmd(key, ms);
@@ -3204,6 +3215,7 @@ static int __attribute__((thiscall)) st_hook(BYTE *self, BYTE *ev)
             if (++g_hit_blocked <= 50) logf_("hit: dropped the avatar's own stim on us (type %d, amount %d) - the shooter's window decides", *(int *)(ev + 0x48), *(int *)(ev + 0x58));
             return 0;
         }
+        if (s == 1 && dmg) voice_hurt(*(int *)(ev + 0x48), *(int *)(ev + 0x58));
         if (g_st_verbose && ++g_st_n[s] <= 200)
             logf_("stim %u (vt rva %x) -> %s %llu: type %d %d %d %d amount %d / %.2f flags %x src %llu inst %llu bytes %02x%02x%02x%02x%02x i78 %d "
                   "v1 (%.2f %.2f %.2f) v2 (%.2f %.2f %.2f) w %08x %08x %08x %08x %08x", g_st_n[s], evt - (unsigned)g_base, s == 2 ? "npc" : s ? "me" : "avatar", s == 2 ? npc_id_of(self) : g_st_id[s],
@@ -3343,6 +3355,7 @@ static void hit_apply(const HitPkt *hp)
     /* an impact from an older peer (see pvpimpact) */
     if (!g_pvpimpact && hp->type == 7 && hp->subvt == 0xE1C120) { logf_("hit %u: the peer's impact on us ignored (amount %d)", hp->seq, hp->amount); return; }
     st_deliver(hp, me, g_st_orig[1], g_av_id);
+    voice_hurt(hp->type, hp->amount);
     if (++g_hit_rx <= 50) logf_("hit %u: the peer hit us (type %d, amount %d, flags %x, part %08x, sub rva %x) -> applied", hp->seq, hp->type, hp->amount, hp->flags, hp->part, hp->subvt);
 }
 
@@ -4692,6 +4705,7 @@ static void npc_shot_apply(const NpcHitPkt *nk)
     if (hd) (*(int *)((BYTE *)hd + 8))--;
     if (!me || *(void ***)me != &g_st_vt[1][1]) return;
     st_deliver(&nk->h, me, g_st_orig[1], src);
+    voice_hurt(nk->h.type, nk->h.amount);
     if (++g_nsht_rx <= 50) logf_("npc shot %u: host NPC %llu hit us (type %d, amount %d, part %08x) -> applied", nk->h.seq, nk->npc, nk->h.type, nk->h.amount, nk->h.part);
 }
 static void npc_anim_rx(const NpcAnimPkt *a)
@@ -5669,6 +5683,104 @@ static void ply_callers(void)
     g_ai_asks = g_ai_swaps = 0;
 }
 
+/* ---- voice of the avatar (BRK1). Everything an agent says goes through FUN_10a090b0 (ECX = agent+0x5E0; bark id, entity it talks
+ * about (one reference is used up), position, variant tag, -1). The game's player never shouts: FUN_10a06c00 refuses its agent
+ * [D+1652108]. The avatar is an AI agent, so the host heard the joiner's avatar when a hit landed on it there; the joiner's own
+ * avatar had no agent and was silent. Now both have one. Hits on the avatar are only a picture of the fight (the puppets shoot
+ * at it too), so its own pain barks are dropped, and it shouts when the other copy says that its player was really hurt.
+ * Agent+0x69C is the voice (enumSpecialCharacterType: 18..29 = the twelve mercenaries as buddies). ---- */
+#define BRK_MAGIC 0x314B5242u      /* "BRK1" */
+#define BARK_HURT 0xF9C164         /* ids of the body-event barks, D+... */
+typedef struct { unsigned magic, seq; int type, amount; } BrkPkt;
+typedef unsigned (__attribute__((thiscall)) *bark_t)(BYTE *self, DWORD *bark, int *about, float *pos, DWORD *tag, int other);
+static bark_t g_bark_orig;
+static char g_skin_shown[32];
+static int g_voice = 1, g_voicelog, g_brk_replay;
+static unsigned g_brk_seq, g_brk_rx, g_brk_n[4];
+static const struct { const char *name; int voice; } g_voices[] = {
+    { "Andre_Hyppolite", 18 }, { "Flora_Guillen", 19 }, { "Frank_Bilders", 20 }, { "Hakim_Echebbi", 21 }, { "Josip_Idromeno", 22 }, { "Marty_Alencar", 23 },
+    { "Michele_Dachss", 24 }, { "Nasreen_Davar", 25 }, { "Paul_Ferenc", 26 }, { "Quarbani_Singh", 27 }, { "Warren_Clyde", 28 }, { "Xianyong_Bai", 29 },
+    /* the others have no combat voice of their own */
+    { "SoF_Generic", 20 }, { "PoliceOfficer", 18 }, { "CabDriver", 18 }, { "APR_Informant", 26 }, { "XOD_Instructor", 18 }, { "Chief_Gendarme", 18 }, { "Radio_DJ", 18 } };
+static BYTE *av_agent(void)
+{
+    typedef void *(__attribute__((thiscall)) *gc_t)(void *ent, void *key);
+    void *h = NULL;
+    BYTE *ao, *c, *ag;
+    if (!g_av_id || GetTickCount() - g_av_lastspawn < 4000) return NULL;
+    ao = entity_obj(g_av_id, &h);
+    if (h) (*(int *)((BYTE *)h + 8))--;
+    c = ao ? ((gc_t)(g_base + 0x4E2CC0))(ao, (void *)(g_base + 0xFE4090)) : NULL;
+    ag = c ? *(BYTE **)(c + 0x14) : NULL;
+    return ag && !IsBadReadPtr(ag, 0xA00) && *(void **)(ag + 0x268) ? ag : NULL;
+}
+static unsigned __attribute__((thiscall)) bark_hook(BYTE *self, DWORD *bark, int *about, float *pos, DWORD *tag, int other)
+{
+    BYTE *ag = *(BYTE **)(self + 4);
+    DWORD id = *bark, tg = tag ? *tag : 0;
+    unsigned r;
+    int av = ag && g_av_id && ag == av_agent();
+    if (g_voice && av && !g_brk_replay && about[2] > 1 &&
+        (id == *(DWORD *)(g_base + BARK_HURT) || id == *(DWORD *)(g_base + 0xF9C160) || id == *(DWORD *)(g_base + 0xF9C2EC) || id == *(DWORD *)(g_base + 0xF9C150))) {
+        about[2]--;
+        return 0;
+    }
+    r = g_bark_orig(self, bark, about, pos, tag, other);
+    if (g_voicelog && ag && (av || g_voicelog > 1)) logf_("voice: %s bark %08x tag %08x type %d -> %d", av ? "avatar" : "npc", id, tg, *(int *)(ag + 0x69C), r & 255);
+    return r;
+}
+/* our player took damage (called for every stim that gets through to it) */
+static void voice_hurt(int type, int amount)
+{
+    static DWORD last;
+    DWORD now = GetTickCount();
+    BrkPkt k = { BRK_MAGIC, g_brk_seq + 1, type, amount };
+    if (!g_voice || !g_ns || g_ns == INVALID_SOCKET || now - last < 300) return;   /* the game itself leaves seconds between two shouts */
+    last = now; g_brk_seq++; g_brk_n[0]++;
+    sendto(g_ns, (char *)&k, sizeof k, 0, (struct sockaddr *)&g_peer, sizeof g_peer);
+}
+static void brk_rx(const BrkPkt *k)
+{
+    BYTE *ag, *ao;
+    int *ctx, v;
+    DWORD id, tg;
+    unsigned r;
+    void *h = NULL;
+    float pos[3];
+    if (!g_voice || !g_bark_orig || k->seq == g_brk_rx) return;
+    g_brk_rx = k->seq; g_brk_n[1]++;
+    if (!(ag = av_agent())) { if (g_voicelog) logf_("voice: the peer is hurt, but the avatar has no agent"); return; }
+    for (v = 0; v < (int)(sizeof g_voices / sizeof *g_voices); v++) if (!strcmp(g_voices[v].name, g_skin_shown)) *(int *)(ag + 0x69C) = g_voices[v].voice;
+    ao = entity_obj(g_av_id, &h);
+    if (h) (*(int *)((BYTE *)h + 8))--;
+    if (!ao) return;
+    memcpy(pos, ao + 0x60, 12);
+    id = *(DWORD *)(g_base + BARK_HURT);
+    tg = *(DWORD *)(g_base + (k->type == 3 ? 0xF9C95C : 0xF9C98C));   /* by a bullet / anything */
+    ctx = ((int *(__cdecl *)(void))(g_base + 0x29B770))();   /* "nobody" */
+    if (!ctx) return;
+    ctx[2]++;
+    g_brk_replay = 1;
+    r = g_bark_orig(ag + 0x5E0, &id, ctx, pos, &tg, -1) & 255;
+    g_brk_replay = 0;
+    g_brk_n[r ? 2 : 3]++;
+    if (g_voicelog) logf_("voice: the peer is hurt (type %d, amount %d): avatar %s, voice %d -> %s", k->type, k->amount, g_skin_shown, *(int *)(ag + 0x69C), r ? "shouts" : "no");
+}
+static void voice_tick(DWORD now)
+{
+    static DWORD last;
+    static const BYTE pro[6] = { 0x81, 0xEC, 0x34, 0x05, 0x00, 0x00 };
+    if (!g_bark_orig && g_ns) {
+        if (memcmp(g_base + 0xA090B0, pro, 6)) { if (g_voice) logf_("voice: unexpected code at A090B0, off"); g_voice = 0; return; }
+        g_bark_orig = (bark_t)make_detour(g_base + 0xA090B0, 6, (void *)bark_hook, 1);
+        logf_("voice: hook on A090B0 installed");
+    }
+    if (now - last > 10000) {
+        if (g_brk_n[0] + g_brk_n[1]) logf_("voice: %u wounds sent, %u received: %u shouts, %u times quiet (the game leaves time between shouts)", g_brk_n[0], g_brk_n[1], g_brk_n[2], g_brk_n[3]);
+        memset(g_brk_n, 0, sizeof g_brk_n); last = now;
+    }
+}
+
 /* ---- looks of the avatar (SKN1). Each copy tells the other whom it looks like, and the avatar is spawned from coop.Av_<name>
  * (host with avai 1: coop.AvAI_<name>), made by tools/make_avatar_skins.py. The name: `skin <name>` or coop_skin.txt next to the
  * probe, else our own character. The joiner plays from the host's save and has the host's character: then it takes somebody who
@@ -5676,7 +5788,7 @@ static void ply_callers(void)
 #define SKN_MAGIC 0x314E4B53u      /* "SKN1" */
 typedef struct { unsigned magic; char name[32]; } SknPkt;
 static const char *const g_skin_strangers[] = { "SoF_Generic", "PoliceOfficer", "CabDriver", "APR_Informant", "XOD_Instructor", "Chief_Gendarme", "Radio_DJ" };
-static char g_skin[32], g_skin_own[32], g_peer_skin[32], g_skin_bad[32], g_skin_shown[32];
+static char g_skin[32], g_skin_own[32], g_peer_skin[32], g_skin_bad[32];
 static int g_skin_read;
 static DWORD g_skin_t, g_skin_wait;
 static int skin_ok(const char *n)
@@ -5772,6 +5884,24 @@ static unsigned long long skin_spawn(float x, float y, float z, int ai)
     return id;
 }
 
+/* beside <archetype> <right> <back>: spawns one next to the avatar, seen from our player (to compare looks in the same light) */
+static void beside_cmd(const char *arch, float right, float back)
+{
+    void *h1 = NULL, *h2 = NULL;
+    BYTE *po = entity_obj(g_net_id, &h1), *ao = g_av_id ? entity_obj(g_av_id, &h2) : NULL;
+    float dx, dy, d;
+    char code[256], res[64];
+    if (h1) (*(int *)((BYTE *)h1 + 8))--;
+    if (h2) (*(int *)((BYTE *)h2 + 8))--;
+    if (!po || !ao) { logf_("beside: no avatar"); return; }
+    dx = *(float *)(ao + 0x60) - *(float *)(po + 0x60); dy = *(float *)(ao + 0x64) - *(float *)(po + 0x64); d = sqrtf(dx * dx + dy * dy) + 1e-3f;
+    dx /= d; dy /= d;
+    snprintf(code, sizeof code, "__out = tostring(SpawnEntityFromArchetype('%s', %.3f, %.3f, %.3f, 0, 0, %.1f))", arch, *(float *)(ao + 0x60) + dy * right + dx * back,
+             *(float *)(ao + 0x64) - dx * right + dy * back, *(float *)(ao + 0x68) + 0.1f, atan2f(dx, -dy) * 57.29578f);
+    lua_eval(code, res, sizeof res);
+    logf_("beside: %s -> %s (we are %.2f m from the avatar)", code, res, d);
+}
+
 static void av_tick(DWORD now)
 {
     av_init_ptr();
@@ -5810,7 +5940,7 @@ static void av_tick(DWORD now)
         if (!g_peer_skin[0]) { if (!g_skin_wait) g_skin_wait = now | 1; if ((int)(now - g_skin_wait) < 2500) return; }   /* an older probe sends none */
         g_av_lastspawn = now;
         if (g_av_np && strstr(g_av_arch, "PawnPlayerNetwork")) {
-            int ai = g_avai && g_npc_role == 1;
+            int ai = (g_avai && g_npc_role == 1) || (g_voice && g_npc_role == 2);   /* joiner: only an AI agent can talk */
             g_skin_shown[0] = 0;
             id = skin_spawn(g_remote.pos[0] + g_av_off[0], g_remote.pos[1] + g_av_off[1], g_remote.pos[2] + 1.0f, ai);
             if (id) {
@@ -8520,6 +8650,7 @@ static void net_tick(void)
         if (r == 16 && rb.magic == 0x314D4C41u && g_npc_role == 2) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr && g_almsync) { g_alm_host = 1; g_alm_zone_rx = *(unsigned long long *)((BYTE *)&rb + 8); alm_set(*(unsigned long long *)((BYTE *)&rb + 8)); } continue; }
         if (r == 16 && rb.magic == 0x314D4C41u) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr && g_npc_role == 1 && g_almsync) { if (!g_alm_pending) logf_("almsync: the joiner's town is alarmed"); g_alm_pending = GetTickCount() | 1; alm_set(*(unsigned long long *)((BYTE *)&rb + 8)); } continue; }
         if (r == (int)sizeof(NpcHitPkt) && rb.magic == NHIT_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) npc_hit_apply((const NpcHitPkt *)&rb); continue; }
+        if (r == (int)sizeof(BrkPkt) && rb.magic == BRK_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) brk_rx((const BrkPkt *)&rb); continue; }
         if (r == (int)sizeof(SknPkt) && rb.magic == SKN_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) skin_rx((const SknPkt *)&rb); continue; }
         if (r > 4 && r < 68 && rb.magic == NAM_MAGIC) {
             /* only while the peer's game is really there: after it left, its relay keeps sending the name for ~20 s and
@@ -8669,6 +8800,7 @@ static void net_tick(void)
     PT(10, veh_tick(now));
     PT(11, sig_tick(now));
     skin_tick(now);
+    voice_tick(now);
     PT(12, door_tick(now));
     mis_tick(now);
     ac_tick(now);

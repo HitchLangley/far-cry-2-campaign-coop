@@ -2,7 +2,9 @@
 # (player.MainCharacter.PawnPlayerNetwork with another body) and, when the patch has coop.PawnPlayerAI (make_avatar_ai.py),
 # coop.AvAI_<name> (the same from that one). The body is the first part of the source archetype's CGraphicComponent, the arms
 # are the second part of the player's own archetype where there is one. Only people whose body is one model (.xbg) can be used;
-# faction soldiers are put together from a kit.
+# faction soldiers are put together from a kit. The face is moved by a facial file (.lfa) made for one head: the network player
+# has Warren's, which pulled the eyelids and eye sockets of every other head out of shape (black, hollow eyes), so each look
+# gets the file of the same person among the buddies.
 # The archetypes are appended to the last root group ("coop"), which ends at EOF, so nothing moves and back references
 # (absolute offsets) stay valid.
 # Usage: python -I make_avatar_skins.py <Data_Win32 of a copy> <out dir>   (writes <out>/patch.fat and <out>/patch.dat)
@@ -25,6 +27,8 @@ assert os.path.abspath(root_dir) != os.path.abspath(out_dir)
 patch_fat = os.path.join(root_dir, 'patch.fat')
 LIB = 'generated\\entitylibrarypatchoverride.fcb'
 NAME, HIDNAME, DISID = 0xFE11D138, 0xB9295CC7, 0x052A103F
+MODEL = (0xBF9B3A5C, zlib.crc32(b'objModel') & 0xFFFFFFFF)            # path of a model part and its hash
+FACIAL = (0xE0AAD6E5, zlib.crc32(b'fileFacialFile') & 0xFFFFFFFF)     # path and its hash in CAnimationComponent
 
 
 def crc(b):
@@ -87,6 +91,18 @@ for prefix, base in (('Av_', 'player.MainCharacter.PawnPlayerNetwork'), ('AvAI_'
         gc, src = component(a, b'CGraphicComponent'), component(archs[source], b'CGraphicComponent')
         assert gc is not None and len(gc.children) == 2 and src is not None and src.children, (base, source)
         gc.children = [src.children[0], src.children[1] if len(src.children) > 1 else gc.children[1]]
+        person = archs['buddies.Buddies.' + name if name in PLAYERS else source]
+        # the body of the buddy too: the player archetypes of Michele and Nasreen have an old unfinished model
+        body = component(person, b'CGraphicComponent').children[0]
+        gc.children[0].values = [(h, val(body, h) if h in MODEL else v) for h, v in gc.children[0].values]
+        assert all(isinstance(val(gc.children[0], h), bytes) for h in MODEL), name
+        face = component(person, b'CAnimationComponent')
+        anim = component(a, b'CAnimationComponent')
+        new = {h: val(face, h) for h in FACIAL}
+        assert all(isinstance(v, bytes) and v for v in new.values()) and all(val(anim, h) is not None for h in FACIAL), (name, new)
+        anim.values = [(h, new.get(h, v)) for h, v in anim.values]
+        if prefix == 'Av_':
+            print('%-16s %s  %s' % (name, val(gc.children[0], MODEL[0]).rstrip(b'\0').decode(), new[FACIAL[0]].rstrip(b'\0').decode()))
         full = b'coop.' + (prefix + name).encode()
         a.values = [(h, full[5:] + b'\0' if h == NAME else v) for h, v in a.values]
         # a duplicate id makes the spawn return an invalid id
