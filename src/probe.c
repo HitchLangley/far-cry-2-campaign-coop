@@ -1214,6 +1214,11 @@ static int veh_seat_of(BYTE *im, unsigned long long pawn_id)
 static unsigned *npc_animvars(BYTE *obj);
 static int ms_id_of(const char *name);
 static void avatar_ms(const char *name, int layer, int force, float from);
+static int ent_ms(unsigned long long eid, const char *name, int layer, int force, float from);
+static int g_av_dock;
+static float g_av_dockp[4];
+static void ms_tree(const char *name);
+static int *dn_syringes(void);
 static void native_cmd(const char *ln)
 {
     unsigned long long id, k0x;
@@ -1515,6 +1520,8 @@ static void native_cmd(const char *ln)
         g_voice = n; logf_("voice %d", n);
     } else if (strncmp(ln, "downed ", 7) == 0) {
         dn_set(atoi(ln + 7));
+    } else if (sscanf(ln, "syringes %d", &n) == 1) {
+        int *sy = dn_syringes(); logf_("syringes: %d -> %d", sy ? *sy : -1, n); if (sy) *sy = n;
     } else if (strncmp(ln, "hurtme ", 7) == 0) {
         dn_hurtme(atoi(ln + 7));
     } else if (strncmp(ln, "vkey ", 5) == 0) {
@@ -2005,6 +2012,14 @@ static void native_cmd(const char *ln)
         logf_("%s %08lx (%d listed)", al ? "sigallow" : "sigdeny", a, *nl);
     } else if (sscanf(ln, "keeppkg %d", &g_keeppkg) == 1) {
         logf_("keeppkg: %d", g_keeppkg);
+    } else if (sscanf(ln, "avdock %d %f %f %f %f", &g_av_dock, &g_av_dockp[0], &g_av_dockp[1], &g_av_dockp[2], &g_av_dockp[3]) >= 1) {
+        logf_("avdock %d: forward %.2f left %.2f up %.2f turn %.0f", g_av_dock, g_av_dockp[0], g_av_dockp[1], g_av_dockp[2], g_av_dockp[3]);
+    } else if (!strncmp(ln, "mstree ", 7)) {
+        char nm[80] = ""; sscanf(ln + 7, "%79s", nm); ms_tree(nm);
+    } else if (!strncmp(ln, "entms ", 6)) {
+        /* entms <avatar|me> <movement name> <layer> <force> <from s>: load a movement on a pawn and play it (research) */
+        char who[8], nm[96]; int ly = 0, fo = 1; float fr = 0.0f;
+        if (sscanf(ln + 6, "%7s %95s %d %d %f", who, nm, &ly, &fo, &fr) >= 2) ent_ms(who[0] == 'a' ? g_av_id : g_net_id, nm, ly, fo, fr);
     } else if (!strncmp(ln, "avms ", 5)) {
         /* avms <clip name> <layer> <force> <from s>: play a move state on the avatar (research) */
         char nm[96]; int ly = 0, fo = 1; float fr = 0.0f;
@@ -2038,7 +2053,7 @@ static void native_cmd(const char *ln)
         }
     } else if (sscanf(ln, "pawnsig %llu %lx", &id, &a) == 2) {
         /* pawnsig <id> <signal crc32>: a signal for the pawn's GO state machine (e.g. b2b02045 entervehicle_new) */
-        BYTE *pw = pawn_comp_of(id);
+        BYTE *pw = pawn_comp_of(id == 1 ? g_net_id : id);
         if (pw) pawn_state_event(pw, (unsigned)a);
         logf_("pawnsig %llu %08lx: %s", id, a, pw ? "sent" : "no pawn");
     } else if (sscanf(ln, "bbset %llu %lx %llx", &id, &a, &k0x) == 3) {
@@ -2837,8 +2852,28 @@ static void npc_fire(BYTE *obj, const float *point)
 }
 
 /* per tick: position (with the test offset), velocity from consecutive packets, yaw for aim/body, fire origin/dir */
+static int g_av_dock;            /* the avatar is shown at a place relative to our player (cradled or carried) */
+static float g_av_dockp[4];      /* forward, left, up (m), turn (degrees) */
+static void av_dock(float *p, float *yaw)
+{
+    void *h = NULL;
+    BYTE *me = g_net_id ? entity_obj(g_net_id, &h) : NULL;
+    float x, y, n;
+    if (h) (*(int *)((BYTE *)h + 8))--;
+    if (!me) return;
+    x = *(float *)(me + 0x40); y = *(float *)(me + 0x44); n = sqrtf(x * x + y * y);      /* row 1 = forward */
+    if (n < 0.1f) return;
+    x /= n; y /= n;
+    p[0] = *(float *)(me + 0x60) + x * g_av_dockp[0] - y * g_av_dockp[1];
+    p[1] = *(float *)(me + 0x64) + y * g_av_dockp[0] + x * g_av_dockp[1];
+    p[2] = *(float *)(me + 0x68) + g_av_dockp[2];
+    *yaw = atan2f(y, x) * 57.29578f - 90.0f + g_av_dockp[3];
+    while (*yaw < 0) *yaw += 360.0f;
+    while (*yaw >= 360.0f) *yaw -= 360.0f;
+}
 static void np_tick(DWORD now)
 {
+    float dyaw = 0;
     float p[3], yaw, dx = g_remote.dir[0], dy = g_remote.dir[1], n = sqrtf(dx * dx + dy * dy);
     BYTE *m = g_av_mem;
     int k, logged = 0;
@@ -2880,6 +2915,7 @@ static void np_tick(DWORD now)
         if (ahead > maxa) ahead = maxa;
         for (k = 0; k < 3; k++) p[k] = g_av_lastpos[k] + g_av_vel[k] * ahead;
     }
+    if (g_av_dock) { av_dock(p, &dyaw); g_av_vel[0] = g_av_vel[1] = g_av_vel[2] = 0; }
     {
         /* a door (cinematic beautifier E16AD0) or a vehicle swaps the main beautifier; the new standard one needs the MP
          * flag at once, not at the next 500 ms check: until then the avatar slid out of the door without walking */
@@ -2927,6 +2963,7 @@ static void np_tick(DWORD now)
         } else
             for (k = 0; k < 3; k++) { *(int *)(m + 0x78 + 0x14 * k) = g_rx_ext.vel[k]; m[0x74 + 0x14 * k] = 1; }
         for (k = 0; k < 4; k++) { *(int *)(m + aimf[k] + 8) = g_rx_ext.aim[k]; m[aimf[k] + 4] = 1; }
+        if (g_av_dock) { np_q(m + 0xAC, 0, 360.0f); np_q(m + 0xC0, dyaw, 360.0f); np_q(m + 0xD4, 0, 360.0f); np_q(m + 0xE8, dyaw, 360.0f); }
         m[0x104] = g_rx_ext.s104; m[0x100] = 1;
         m[0x11C] = g_rx_ext.s11c; m[0x118] = 1;      /* 1 = crouched */
         m[0x110] = g_rx_ext.s110; m[0x10C] = 1;
@@ -3289,6 +3326,17 @@ static void st_hook_npc(BYTE *obj)
  * puppet for NPC shots) as source and instigator */
 static void st_deliver(const HitPkt *hp, BYTE *target, void *orig, unsigned long long srcid)
 {
+    {   /* our player while loading: its counters have no pawn yet (+0x60), the damage code reads it (D+69E920, null) */
+        typedef void *(__attribute__((thiscall)) *gcomp_t)(void *ent, void *key);
+        void *hd = NULL;
+        BYTE *me = g_net_id ? entity_obj(g_net_id, &hd) : NULL, *cc;
+        if (hd) (*(int *)((BYTE *)hd + 8))--;
+        if (me && me == target && (!(cc = ((gcomp_t)(g_base + 0x4E2CC0))(me, (void *)(g_base + 0xFDF9A8))) || !*(void **)(cc + 0x60))) {
+            static unsigned n;
+            if (n++ < 10) logf_("hit on our player dropped: it has no pawn yet (loading)");
+            return;
+        }
+    }
     typedef void *(__fastcall *ctor_t)(void *ev);
     BYTE ev[0xC0], *nh;
     void *ah = NULL;
@@ -7152,6 +7200,44 @@ static int ms_id_of(const char *name)
     c = ~c;
     return ((int (*)(unsigned *))(g_base + 0x51F4C0))(&c);
 }
+static unsigned name_crc(const char *name)
+{
+    unsigned c = 0xFFFFFFFFu; int k;
+    for (; *name; name++) for (c ^= (BYTE)tolower((BYTE)*name), k = 0; k < 8; k++) c = c & 1 ? c >> 1 ^ 0xEDB88320u : c >> 1;
+    return ~c;
+}
+/* make sure a pawn holds a movement (CMovementResource, by name) and its clips: 1 = loaded */
+static int ent_movement(BYTE *obj, const char *name)
+{
+    BYTE *k = obj ? dep_container(obj) : NULL, *r;
+    unsigned rid = name_crc(name);
+    if (!k && g_net_id) {       /* the avatar has no container of its own: our player's keeps the clips loaded */
+        void *hd = NULL;
+        BYTE *me = entity_obj(g_net_id, &hd);
+        if (hd) (*(int *)((BYTE *)hd + 8))--;
+        k = me ? dep_container(me) : NULL;
+    }
+    if (!k) return 0;
+    r = ((BYTE *(__attribute__((thiscall)) *)(void *, unsigned *))(*(void ***)k)[0x48 / 4])(k, &rid);
+    if (!r) {
+        ((void (*)(unsigned *, void *))(g_base + 0x520A60))(&rid, k);
+        r = ((BYTE *(__attribute__((thiscall)) *)(void *, unsigned *))(*(void ***)k)[0x48 / 4])(k, &rid);
+        logf_("movement %s added: %s", name, r ? "yes" : "NO");
+    }
+    return r && ((char (__attribute__((thiscall)) *)(void *))(*(void ***)r)[6])(r);
+}
+static int ent_ms(unsigned long long eid, const char *name, int layer, int force, float from)
+{
+    void *hd = NULL;
+    BYTE *obj = eid ? entity_obj(eid, &hd) : NULL, *ac;
+    int id = ms_id_of(name), ld;
+    if (hd) (*(int *)((BYTE *)hd + 8))--;
+    ac = obj ? ((BYTE *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDF190)) : NULL;
+    ld = ent_movement(obj, name);
+    logf_("entms %s -> %x loaded %d layer %d force %d from %.2f%s", name, id, ld, layer, force, from, ac ? "" : " (no entity)");
+    if (ac && id >= 0) ((void (__attribute__((thiscall)) *)(void *, int, int, int, float))(g_base + 0x51F500))(ac, id, layer, force, from);
+    return ld;
+}
 static void avatar_ms(const char *name, int layer, int force, float from)
 {
     void *hd = NULL;
@@ -7178,6 +7264,27 @@ static void pkg_walk(BYTE *n, unsigned pkg, unsigned *ids, int *cnt, int depth)
             if (k == *cnt && *cnt < PKG_CLIPS) ids[(*cnt)++] = id;
         } else if (depth < 12) pkg_walk(*(BYTE **)(n + 0x10), pkg, ids, cnt, depth + 1);
     }
+}
+/* mstree <movement>: the clip tree of a move state, raw (research: by which variable a clip is chosen) */
+static void ms_walk(BYTE *n, int depth)
+{
+    int guard, k;
+    for (guard = 0; n && guard < 64 && !IsBadReadPtr(n, 0x40); n = *(BYTE **)(n + 8), guard++) {
+        char l[220]; int len = 0;
+        unsigned vt = *(unsigned *)n - (unsigned)g_base;
+        for (k = 0; k < 16; k++) len += snprintf(l + len, sizeof l - len, " %x", *(unsigned *)(n + 4 * k));
+        logf_("mstree %*s%x:%s", depth * 2, "", vt, l);
+        if (vt != 0xE36AE8 && vt != 0xE37938 && depth < 8) ms_walk(*(BYTE **)(n + 0x10), depth + 1);
+    }
+}
+static void ms_tree(const char *name)
+{
+    BYTE *g = *(BYTE **)(g_base + 0x16055F4), *m = g ? *(BYTE **)(g + 0xE3E0) : NULL, **o = m ? *(BYTE ***)(m + 0x38) : NULL;
+    int id = ms_id_of(name);
+    logf_("mstree %s = %x", name, id);
+    if (!o || id < 0 || id >= (int)*(unsigned *)(m + 0x3C) || IsBadReadPtr(o[id], 0x20)) return;
+    hexdump_(o[id], 0x40);
+    ms_walk(*(BYTE **)(o[id] + 0x10), 1);
 }
 /* The campaign's dependency table does not list the clips of "multiplayer", so the package comes up empty: add them (the clip id
  * is the hash of its file, all are in worlds.fat, 0.6 MB). Package vf+0x60 adds a child and loads it */
@@ -7209,18 +7316,18 @@ static int pkg_fill(BYTE *pk, unsigned pkg, void *mgr)
  * "multiplayer": the third-person clips of multiplayer players (animation variable 0x0D = 1), never loaded in the campaign. A
  * state without its clip has no length and never ends: that froze the avatar at the syringe.
  * We hold a reference and a load count of our own. FUN_100788e0(manager, &handle, &id) finds or creates one (+1 reference) */
-static const struct { unsigned id; const char *name; } g_keep_pkg[] = { { 0xB2021990u, "malaria" }, { 0x451F1B25u, "multiplayer" } };
-static int g_keeppkg = 3;             /* keeppkg <bits>: which of them (before the avatar appears) */
+static const struct { unsigned id; const char *name; } g_keep_pkg[] = { { 0xB2021990u, "malaria" }, { 0x451F1B25u, "multiplayer" }, { 0x55C9CA5Bu, "buddydown" } };
+static int g_keeppkg = 7;             /* keeppkg <bits>: which of them (before the avatar appears) */
 static void keep_packages(DWORD now)
 {
-    static BYTE *pk[2];
-    static int done[2];
+    static BYTE *pk[3];
+    static int done[3];
     static DWORD lt;
     void *mgr = *(void **)(g_base + 0x1606294);
     int i;
     if (!mgr || now - lt < 500) return;
     lt = now;
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 3; i++) {
         unsigned id = g_keep_pkg[i].id;
         void *h[2] = { NULL, NULL };
         if (!(g_keeppkg >> i & 1)) continue;
@@ -8601,14 +8708,19 @@ static void tgt_why(void)
 /* ---- downed and revived (DWN1) ----
  * Every change of the player's health goes through FUN_10103f30 (thiscall health, float new, 3 args; the setter vf+0x10 of the
  * health object *(counters comp FDF9A8 + 0x44): +0x10 health, +0x14 maximum). While the other player is there, a value of 0 or
- * less for our player is not written: the player goes down instead. Down = the game's own malaria collapse (the other copy
- * already shows it on the avatar), no damage, no pill or syringe. The partner within 3.2 m holds E for 3.5 s: up again with
- * 40% health. Time over (40, 25, 15 s, the count starts again after 3 minutes on our feet): we wake up at the nearest open safe
+ * less for our player is not written: the player goes down instead. Below one bar the game bleeds: D+6A1219 asks for health
+ * minus bar / time each frame, and the time comes out as 0 (-inf, dead at once: 7 hits of 52.8 killed with 100 left). With a
+ * partner the last bar bleeds away over 15 s instead and can still be healed.
+ * Down = on the back (pawn_player_rescue_fall), only looking (action map "lyingdown"), weapon away, no damage, no pill or
+ * syringe; the avatar on the other copy falls and lies propped up like a wounded buddy (pawn_buddydown_buddyneutral).
+ * The partner within 3.2 m chooses: hold E = heal (3.5 s and one of its syringes, 7 s without one), G = take and drag away
+ * (action map "briefing": walking, no weapons), G again = put down. The count waits while dragged.
+ * Time over (40, 25, 15 s, the count starts again after 3 minutes on our feet): we wake up at the nearest open safe
  * house of this map (its spawn point, from SavePoints.domino). Both down: the host's player really dies with the buddy rescue
  * blocked, the game over page loads a save and RLD1 takes the joiner along. Without a partner the game's own death stays. */
 #define DWN_MAGIC 0x314E5744u      /* "DWN1" */
 #define DN_HOLD 3500
-typedef struct { unsigned magic; int state, left, help, done; } DwnPkt;   /* state 0 up, 1 down, 2 getting up; left ms; help: I am lifting you; done ms */
+typedef struct { unsigned magic; int state, left, help, done, carry; } DwnPkt;   /* state 0 up, 1 down, 2 getting up; left ms; help: I am healing you (1 with a syringe, 2 without); done ms; carry: I drag you */
 static const struct { unsigned long long spawn, house; int world; float p[3]; } g_shouse[] = {
 #include "safehouses.h"
 };
@@ -8616,9 +8728,12 @@ static int g_downed = 1;           /* downed 0|1 */
 static void *g_hpset_orig;
 static BYTE *volatile g_dn_hc;     /* our player's health object */
 static volatile int g_dn_state, g_dn_want, g_dn_die;
-static volatile int g_dn_pass;     /* our own pill signal may pass */
 static DWORD g_dn_at, g_dn_total, g_dn_up_at, g_dn_last, g_dn_help_t, g_dn_done, g_dn_both_t;
-static int g_dn_count, g_dn_pills = -1;
+static int g_dn_count;
+static int g_dn_map;             /* we pushed an action map: 1 down, 2 healing, 3 dragging */
+static volatile int g_dn_healing; /* we heal the other player: 1 with a syringe, 2 without */
+static int g_dn_carry;           /* we drag the other player */
+static DWORD g_dn_carried_t;     /* the other player drags us: last packet */
 static DwnPkt g_dn_peer;
 static DWORD g_dn_peer_t;
 static float g_dn_pin[3];
@@ -8632,16 +8747,30 @@ static int dn_partner(void)
 static int dn_peer_state(void) { return g_dn_peer_t && (int)(GetTickCount() - g_dn_peer_t) < 3000 ? g_dn_peer.state : 0; }
 static void __attribute__((thiscall)) hpset_hook(BYTE *hc, float v, int a, int b, void *c)
 {
+    unsigned from = (unsigned)((BYTE *)__builtin_return_address(0) - g_base);
     if (hc == g_dn_hc && !g_dn_die) {
-        if (g_dn_state || g_dn_want) { if (!(v >= *(float *)(hc + 0x10))) return; }
-        else if (!(v > 0.0f) && dn_partner()) { g_dn_want = 1; v = *(float *)(hc + 0x14) * 0.25f; }
+        float cur = *(float *)(hc + 0x10);
+        if (g_dn_healing == 1 && v > cur) return;       /* the syringe clip would heal ourselves */
+        if (g_dn_state || g_dn_want) { if (!(v >= cur)) return; }
+        else if (!(v > 0.0f) && dn_partner()) {
+            if (from == 0x6A1219 && cur > 0.0f) {      /* bleeding in the last bar, see above */
+                static DWORD bt;
+                DWORD now = GetTickCount(), dt = now - bt;
+                if (dt > 1000) logf_("downed: the last bar bleeds, %.0f of %.0f left", cur, *(float *)(hc + 0x14));
+                if (dt > 100) dt = 16;
+                bt = now;
+                v = cur - *(float *)(hc + 0x14) / 5 * dt / 15000.0f;
+            }
+            if (!(v > 0.0f)) { logf_("downed: health %.1f -> 0 from D+%x", cur, from); g_dn_want = 1; v = 1.0f; }
+        }
+        if (g_siglog && v < cur && from != 0x6A1219) logf_("hpset: %.1f -> %.1f of %.0f from D+%x", cur, v, *(float *)(hc + 0x14), from);
     }
     ((void (__attribute__((thiscall)) *)(BYTE *, float, int, int, void *))g_hpset_orig)(hc, v, a, b, c);
 }
 /* called from the signal hook: pill, syringe and wound healing of our player do nothing while it lies */
 static int dn_blocks(unsigned hash)
 {
-    return g_dn_state == 1 && !g_dn_pass && (hash == 0x7C95F3D8u || hash == 0x7C18F540u || hash == 0xDDEB2BBFu);
+    return g_dn_state == 1 && (hash == 0x7C95F3D8u || hash == 0x7C18F540u || hash == 0xDDEB2BBFu);
 }
 static BYTE *dn_counters(BYTE *me)
 {
@@ -8655,10 +8784,48 @@ static void dn_sethp(float part)
     BYTE *hc = g_dn_hc;
     if (hc && g_hpset_orig) ((void (__attribute__((thiscall)) *)(BYTE *, float, int, int, void *))g_hpset_orig)(hc, *(float *)(hc + 0x14) * part, -1, -1, &why);
 }
+/* our syringes: inventory comp FDE384, list *(+0x10)+0x4E4 {items, count}, item +0x0C name crc, +0x14 number, +0x18 maximum */
+static int *dn_syringes(void)
+{
+    typedef void *(__attribute__((thiscall)) *gcomp_t)(void *ent, void *key);
+    void *h = NULL;
+    BYTE *me = g_net_id ? entity_obj(g_net_id, &h) : NULL, *inv, *l, **it;
+    unsigned i, n, want = name_crc("syringe");
+    if (h) (*(int *)((BYTE *)h + 8))--;
+    inv = me ? ((gcomp_t)(g_base + 0x4E2CC0))(me, (void *)(g_base + 0xFDE384)) : NULL;
+    if (!inv || IsBadReadPtr(inv + 0x10, 4) || !(l = *(BYTE **)(inv + 0x10)) || IsBadReadPtr(l + 0x4E4, 8)) return NULL;
+    it = *(BYTE ***)(l + 0x4E4); n = *(unsigned *)(l + 0x4E8);
+    if (n > 256 || IsBadReadPtr(it, n * 4)) return NULL;
+    for (i = 0; i < n; i++) if (it[i] && !IsBadWritePtr(it[i], 0x20) && *(unsigned *)(it[i] + 0xC) == want) return (int *)(it[i] + 0x14);
+    return NULL;
+}
+static int ent_ms_now(BYTE *obj)
+{
+    const unsigned *v = obj ? npc_animvars(obj) : NULL;
+    return v ? *(const int *)((const BYTE *)v - 0x10 + 0x220) : -1;
+}
+static void ent_ms_id(BYTE *obj, int id, float from)
+{
+    BYTE *ac = obj ? ((BYTE *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDF190)) : NULL;
+    if (ac && id >= 0) ((void (__attribute__((thiscall)) *)(void *, int, int, int, float))(g_base + 0x51F500))(ac, id, 0, 1, from);
+}
+/* weapon away and another set of keys, or back */
+static void dn_map(int what)
+{
+    static const char *nm[4] = { "", "lyingdown", "lyingdown", "briefing" };
+    char code[160], out[64];
+    if (what == g_dn_map) return;
+    if (g_dn_map) { snprintf(code, sizeof code, "PopPlayerActionMap('%s') __out = 'ok'", nm[g_dn_map]); lua_eval(code, out, sizeof out); logf_("downed: keys back from %s: %s", nm[g_dn_map], out); }
+    if (what) snprintf(code, sizeof code, "%s PushPlayerActionMap('%s') __out = 'ok'", g_dn_map ? "" : "HolsterWeapon()", nm[what]);
+    else snprintf(code, sizeof code, "DrawWeapon() __out = 'ok'");
+    lua_eval(code, out, sizeof out);
+    logf_("downed: keys %s: %s", what ? nm[what] : "normal, weapon drawn", out);
+    g_dn_map = what;
+}
 static void dn_send(void)
 {
     extern int dn_helping(void);
-    DwnPkt k = { DWN_MAGIC, g_dn_state, g_dn_state == 1 ? (int)(g_dn_total - (GetTickCount() - g_dn_at)) : 0, dn_helping(), (int)g_dn_done };
+    DwnPkt k = { DWN_MAGIC, g_dn_state, g_dn_state == 1 ? (int)(g_dn_total - (GetTickCount() - g_dn_at)) : 0, dn_helping(), (int)g_dn_done, g_dn_carry };
     sendto(g_ns, (char *)&k, sizeof k, 0, (struct sockaddr *)&g_peer, sizeof g_peer);
 }
 static int key_down(int scan, int vk)
@@ -8681,7 +8848,10 @@ static float dn_peer_dist(void)
 }
 int dn_helping(void)
 {
-    return !g_dn_state && dn_peer_state() == 1 && dn_peer_dist() < 3.2f && key_down(0x12, 'E');
+    int *sy;
+    if (g_dn_state || g_dn_carry || dn_peer_state() != 1 || dn_peer_dist() >= 3.2f || !key_down(0x12, 'E')) return 0;
+    sy = dn_syringes();
+    return sy && *sy > 0 ? 1 : 2;
 }
 static void dn_rx(const DwnPkt *k)
 {
@@ -8690,12 +8860,16 @@ static void dn_rx(const DwnPkt *k)
     g_dn_peer = *k; g_dn_peer_t = now | 1;
     if (k->state != was) {
         logf_("downed: the other player %s", k->state == 1 ? "is down" : k->state == 2 ? "gets up" : "is on its feet");
-        if (k->state == 1) notice_player(g_peer_nick, L"ранен! Подойдите и удерживайте E");
+        if (k->state == 1) notice_player(g_peer_nick, L"ранен! Подойдите к нему");
     }
     if (g_dn_state == 1 && k->help) {
-        if (g_dn_help_t && now - g_dn_help_t < 400) g_dn_done += now - g_dn_help_t;
-        else { logf_("downed: the partner lifts us"); notice_w(L"Напарник вас поднимает"); }
+        if (g_dn_help_t && now - g_dn_help_t < 400) g_dn_done += (now - g_dn_help_t) / (k->help == 2 ? 2 : 1);
+        else { logf_("downed: the partner heals us (%s)", k->help == 2 ? "no syringe" : "syringe"); notice_w(L"Напарник вас лечит"); }
         g_dn_help_t = now | 1;
+    }
+    if (g_dn_state == 1 && k->carry) {
+        if (!g_dn_carried_t) { logf_("downed: the partner drags us"); notice_w(L"Напарник вас тащит"); }
+        g_dn_carried_t = now | 1;
     }
 }
 static void dn_move(float x, float y, float z)
@@ -8730,18 +8904,60 @@ static int dn_house(const float *p)
     }
     return best;
 }
+#define DN_STAND "pawn_generic_movement"      /* the move state of standing and walking */
 static void dn_get_up(DWORD now, float part)
 {
+    void *h = NULL;
+    BYTE *me = entity_obj(g_net_id, &h);
+    if (h) (*(int *)((BYTE *)h + 8))--;
     g_dn_state = 2; g_dn_up_at = now | 1; g_dn_done = 0;
     dn_sethp(part);
+    ent_ms_id(me, ms_id_of(DN_STAND), 0.0f);
+    dn_map(0);
+}
+static const char *const g_dn_clips[] = { "pawn_player_rescue_fall", "pawn_hmrhealth_standtoknee", "pawn_hmrhealth_kneeexpire", "pawn_buddydown_buddyneutral", "pawn_buddydown_buddycall", "pawn_generic_healsyringe" };
+/* the avatar of a downed player: falls to its knees, onto its back, then lies propped up and calls now and then. The avatar's own
+ * state machine asks for its standing clip again at times, so ours is asked for whenever another one shows */
+static void dn_avatar(DWORD now)
+{
+    static DWORD t0, ask, call_t;
+    static int last;
+    void *h = NULL;
+    BYTE *av = g_av_id ? entity_obj(g_av_id, &h) : NULL;
+    int want, id, down = dn_peer_state() == 1;
+    DWORD t;
+    if (h) (*(int *)((BYTE *)h + 8))--;
+    if (!av) { t0 = 0; return; }
+    if (!down) {
+        if (t0) { logf_("downed: avatar up, body %x -> %x", ent_ms_now(av), ms_id_of(DN_STAND)); ent_ms_id(av, ms_id_of(DN_STAND), 0.0f); t0 = 0; }
+        return;
+    }
+    if (!t0) { t0 = now | 1; last = 0; call_t = now; logf_("downed: avatar falls (body was %x)", ent_ms_now(av)); }
+    t = now - t0;
+    want = t < 1100 ? 1 : t < 2400 ? 2 : 3;
+    if (want == 3 && now - call_t > 9000) { if (now - call_t > 12000) call_t = now; else want = 4; }
+    id = ms_id_of(g_dn_clips[want]);
+    if (want != last || (ent_ms_now(av) != id && now - ask > 150)) {
+        static unsigned n;
+        if (want == last && (n++ < 20 || !(n % 100))) logf_("downed: avatar body was %x, %s again (%u)", ent_ms_now(av), g_dn_clips[want], n);
+        last = want; ask = now;
+        ent_ms_id(av, id, 0.0f);
+    }
+}
+static void dn_drop(const char *why)
+{
+    if (!g_dn_carry) return;
+    logf_("downed: put down (%s)", why);
+    g_dn_carry = 0; g_av_dock = 0;
+    dn_map(0); dn_send();
 }
 static void dn_tick(DWORD now)
 {
     static const BYTE pro[9] = { 0xF3, 0x0F, 0x10, 0x4C, 0x24, 0x04, 0x83, 0xEC, 0x50 };
-    static DWORD fall_t, pill_t, tell_t, near_t;
+    static DWORD fall_t, tell_t, near_t, load_t;
+    static int fall_id = -1;
     void *h = NULL;
-    BYTE *me, *cc, *st;
-    unsigned an;
+    BYTE *me, *cc;
     char out[64];
     if (!g_hpset_orig && g_base && g_ns && g_ns != INVALID_SOCKET) {
         if (memcmp(g_base + 0x103F30, pro, sizeof pro)) { logf_("downed: unexpected code at 103F30, off"); g_hpset_orig = (void *)1; g_downed = 0; }
@@ -8752,35 +8968,62 @@ static void dn_tick(DWORD now)
     cc = me ? dn_counters(me) : NULL;
     if (!cc) {     /* loading, menu, dead: a new start */
         if (g_dn_hc || g_dn_state) logf_("downed: our player is gone, state %d ends", g_dn_state);
-        g_dn_hc = NULL; g_dn_state = g_dn_want = g_dn_die = 0; g_dn_both_t = g_dn_pin_t = 0; g_dn_house = 0; g_dn_pills = -1;
+        g_dn_hc = NULL; g_dn_state = g_dn_want = g_dn_die = 0; g_dn_both_t = g_dn_pin_t = 0; g_dn_house = 0; g_dn_carry = g_av_dock = 0;
         return;
     }
     g_dn_hc = *(BYTE **)(cc + 0x44);
     if (g_dn_blocked && !g_dn_die) { g_dn_blocked = 0; lua_eval("UnblockBuddyRescue() __out = 'ok'", out, sizeof out); logf_("downed: loaded, buddy rescue free again: %s", out); }
     if (!g_ns || g_ns == INVALID_SOCKET || !g_downed || (!g_dn_state && !g_dn_want && !g_dn_peer_t && !dn_partner())) return;
-    st = pawn_state_of(me); an = mal_anim(st);
+    if (g_dn_map && !g_dn_state && !g_dn_carry && !dn_helping()) dn_map(0);      /* healing ended, or a load in between */
+    if (now - load_t > 2000) {       /* the clips stay loaded while there is a partner */
+        int i;
+        load_t = now;
+        for (i = 0; i < (int)(sizeof g_dn_clips / sizeof *g_dn_clips); i++) ent_movement(me, g_dn_clips[i]);
+    }
     if (g_dn_want) {
         static const DWORD bleed[3] = { 40000, 25000, 15000 };
         if (now - g_dn_last > 180000) g_dn_count = 0;
         g_dn_total = bleed[g_dn_count < 2 ? g_dn_count : 2]; g_dn_count++;
-        g_dn_state = 1; g_dn_want = 0; g_dn_at = now; g_dn_done = 0; g_dn_help_t = 0; fall_t = 0; tell_t = 0; g_dn_both_t = 0;
+        g_dn_state = 1; g_dn_want = 0; g_dn_at = now; g_dn_done = 0; g_dn_help_t = 0; fall_t = 0; tell_t = 0; g_dn_both_t = 0; g_dn_carried_t = 0;
+        dn_drop("we are down too");
+        fall_id = ms_id_of(g_dn_clips[0]);
+        dn_map(1);
         logf_("downed: we are down (time %u), %lu s to be lifted", g_dn_count, g_dn_total / 1000);
         dn_send();
     }
     if (g_dn_state == 1) {
-        if (!an && !g_dn_die && now - fall_t > 2500) { fall_t = now; lua_eval("Game:ForceMalaria(1,0) __out = 'ok'", out, sizeof out); logf_("downed: collapse asked for: %s", out); }
+        if (!g_dn_die && (!fall_t || (ent_ms_now(me) != fall_id && (int)(now - fall_t) > 300))) {
+            if (fall_t) logf_("downed: our body was %x, lying down again", ent_ms_now(me));
+            ent_ms_id(me, fall_id, fall_t ? 3.0f : 0.0f);
+            fall_t = now | 1;
+        }
+        if (g_dn_carried_t) {        /* dragged: before the partner's feet; the count waits */
+            static DWORD ct;
+            float fx = -g_remote.dir[1], fy = g_remote.dir[0], n = sqrtf(fx * fx + fy * fy), ahead = 1.5f, d[3], k;
+            int i, over = (int)(now - g_dn_carried_t) > 500;
+            if (now - ct < 200) g_dn_at += now - ct;
+            ct = now;
+            if (over) { ahead = 0.5f; logf_("downed: put down by the partner"); notice_w(L"Напарник вас опустил"); g_dn_carried_t = 0; }
+            if (n > 0.1f) {
+                d[0] = g_remote.pos[0] + fx / n * ahead; d[1] = g_remote.pos[1] + fy / n * ahead; d[2] = g_remote.pos[2] + 0.05f;
+                k = over ? 1.0f : 0.25f;
+                for (i = 0; i < 3; i++) d[i] = *(float *)(me + 0x60 + 4 * i) + (d[i] - *(float *)(me + 0x60 + 4 * i)) * k;
+                dn_move(d[0], d[1], d[2]);
+            }
+        }
         if (!dn_partner()) { logf_("downed: the partner is gone, up again"); dn_get_up(now, 0.25f); }
         else if (dn_peer_state() == 1) {
             /* both are down: the timers stop; the host dies for both after 2.5 s */
             g_dn_at = now - (g_dn_total - 5000);
             if (!g_dn_both_t) { g_dn_both_t = now | 1; logf_("downed: both are down"); notice_w(L"Оба ранены: загрузка последнего сохранения"); }
-            else if (g_npc_role == 1 && !g_dn_die && now - g_dn_both_t > 2500) {
+            else if (g_npc_role == 1 && !g_dn_die && (int)(now - g_dn_both_t) > 2500) {
                 logf_("downed: both down, the host's player dies");
                 lua_eval("BlockBuddyRescue() __out = 'ok'", out, sizeof out);
                 g_dn_die = g_dn_blocked = 1;
+                dn_map(0);
                 dn_sethp(0.0f);
             }
-        } else if (g_dn_done >= DN_HOLD) { logf_("downed: lifted by the partner after %lu s", (now - g_dn_at) / 1000); notice_w(L"Напарник вас поднял"); dn_get_up(now, 0.4f); }
+        } else if (g_dn_done >= DN_HOLD) { logf_("downed: healed by the partner after %lu s", (now - g_dn_at) / 1000); notice_w(L"Напарник вас вылечил"); dn_get_up(now, 0.4f); }
         else if (now - g_dn_at >= g_dn_total && !(g_dn_help_t && (int)(now - g_dn_help_t) < 400)) {
             int i = dn_house((float *)(me + 0x60));
             if (i >= 0) {
@@ -8796,9 +9039,7 @@ static void dn_tick(DWORD now)
         }
     }
     if (g_dn_state == 2) {
-        /* out of the collapse the game's own way: the pill (the looped state takes it). It costs none of the player's pills */
-        BYTE *pw;
-        if (g_dn_house && !an && now - g_dn_up_at > 1000) {
+        if (g_dn_house && (int)(now - g_dn_up_at) > 1000) {
             /* only now: the collapse holds the camera, moved earlier it stayed where we fell. The game's own teleport of the
              * mission scripts; if it does not take us there, our body is moved by hand */
             float dx = *(float *)(me + 0x60) - g_dn_pin[0], dy = *(float *)(me + 0x64) - g_dn_pin[1];
@@ -8810,33 +9051,49 @@ static void dn_tick(DWORD now)
                 lua_eval(code, out, sizeof out);
                 logf_("downed: teleport to the safe house: %s", out);
                 notice_w(L"Никто не помог: вы очнулись в убежище");
-            } else if (now - g_dn_pin_t > 1500) {
+            } else if ((int)(now - g_dn_pin_t) > 1500) {
                 if (!there && now - g_dn_pin_t < 5000) { static DWORD lg; if (now - lg > 6000) { lg = now; logf_("downed: still %.0f m away, moved by hand", sqrtf(dx * dx + dy * dy)); } dn_move(g_dn_pin[0], g_dn_pin[1], g_dn_pin[2]); }
                 else if (there || now - g_dn_pin_t > 5000) { logf_("downed: at the safe house: %s", there ? "yes" : "NO"); g_dn_house = 0; g_dn_pin_t = 0; }
             }
         }
-        if (an == ANIM_MAL_IN) { }
-        else if (an == ANIM_MAL_LOOP && now - pill_t > 1500 && (pw = pawn_comp_of(g_net_id))) {
-            pill_t = now;
-            if (g_dn_pills < 0) g_dn_pills = *(int *)(cc + 0xF0);
-            if (*(int *)(cc + 0xF0) < 2) *(int *)(cc + 0xF0) = 2;
-            g_dn_pass = 1; pawn_state_event(pw, SIG_MAL_PILL); g_dn_pass = 0;
-            logf_("downed: getting up (pills %d)", g_dn_pills);
-        } else if (!an && now - g_dn_up_at > 1000 && !g_dn_house) {
-            if (g_dn_pills >= 0) { logf_("downed: pills %d -> %d as before", *(int *)(cc + 0xF0), g_dn_pills); *(int *)(cc + 0xF0) = g_dn_pills; g_dn_pills = -1; }
+        if ((int)(now - g_dn_up_at) > 1000 && !g_dn_house) {
             g_dn_state = 0; g_dn_last = now;
             logf_("downed: on our feet again after %lu ms", now - g_dn_up_at);
             dn_send();
         }
     }
     /* the partner's side: what to press, when close enough */
-    if (dn_peer_state() == 1 && !g_dn_state) {
+    dn_avatar(now);
+    if (!g_dn_state) {
         float d = dn_peer_dist();
-        static int lifting;
-        int l = dn_helping();
-        if (l && !lifting) { notice_w(L"Поднимаете напарника: удерживайте E"); logf_("downed: we lift the other player"); }
-        else if (!l && d < 3.2f && now - near_t > 4000) { near_t = now; notice_w(L"Удерживайте E, чтобы поднять напарника"); }
-        lifting = l;
+        static int healing, gkey, syr0;
+        static DWORD inj_t;
+        int l = dn_helping(), g = key_down(0x22, 'G'), press = g && !gkey, ps = dn_peer_state();
+        gkey = g;
+        if (g_dn_carry) {
+            if (ps != 1) dn_drop("no longer down");
+            else if (!dn_partner()) dn_drop("the partner is gone");
+            else if (press) { dn_drop("G"); near_t = now - 3000; }
+        } else if (ps == 1 && press && d < 3.2f && !l) {
+            logf_("downed: we drag the other player");
+            g_dn_carry = 1;
+            g_av_dockp[0] = 1.5f; g_av_dockp[1] = 0; g_av_dockp[2] = 0; g_av_dockp[3] = 180.0f; g_av_dock = 1;
+            dn_map(3); dn_send();
+            notice_w(L"Тащите напарника. G - опустить");
+        }
+        if (l && !healing) { dn_map(2); notice_w(l == 1 ? L"Лечите напарника: удерживайте E" : L"Шприцев нет, перевязка дольше: удерживайте E"); logf_("downed: we heal the other player (%d)", l); inj_t = l == 1 ? now | 1 : 0; { int *sy = dn_syringes(); syr0 = sy ? *sy : 0; } }
+        else if (ps == 1 && !l && !g_dn_carry && d < 3.2f && now - near_t > 4000) { near_t = now; notice_w(L"E (удерживать) - лечить, G - тащить"); }
+        if (!l && healing == 1) {        /* the clip takes one of our syringes in the middle: one if the other got up, none if not */
+            int *sy = dn_syringes();
+            if (sy) { *sy = syr0 - (ps != 1 && dn_partner() && syr0 > 0); logf_("downed: syringes %d -> %d", syr0, *sy); }
+        }
+        if (l && inj_t && (int)(now - inj_t) > 600) {        /* the weapon is away: the syringe in our hands */
+            BYTE *ac = ((BYTE *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(me, (void *)(g_base + 0xFDF190));
+            int id = ms_id_of(g_dn_clips[5]);
+            if (ac && id >= 0) ((void (__attribute__((thiscall)) *)(void *, int, int, int, float))(g_base + 0x51F500))(ac, id, 1, 1, 0.0f);
+            inj_t = 0;
+        }
+        healing = g_dn_healing = l;
     }
     {
         static DWORD sent;

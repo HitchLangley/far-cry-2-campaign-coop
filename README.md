@@ -10,7 +10,7 @@ Maintained by [HitchLangley](https://github.com/HitchLangley). Started from
 [MortyRei/fc2-coop-probe](https://github.com/MortyRei/fc2-coop-probe) (initial import, MIT);
 everything after that is developed here, on the `main` branch.
 
-<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 45% overall; joining 85%, partner avatar 85%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 66 h of AI-assisted development, 928 game test runs, 120 commits."></p>
+<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 45% overall; joining 85%, partner avatar 85%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 66 h of AI-assisted development, 946 game test runs, 121 commits."></p>
 
 The percentages are the maintainer's estimates (missions and world state weigh more in the overall figure); redraw with `python tools/make_progress_svg.py`.
 
@@ -25,7 +25,7 @@ over Steam. The newest work (enemies, NPC fights) has not been run on two PCs ye
 | Partner avatar | Works: 19 looks (the twelve mercenaries and seven others), walking and running animations, heading, weapons with switch animations, shots, reloading, grenade throw, malaria attacks (falls to all fours, takes the pill, gets up), the syringe and wound healing, doors, map and GPS in the hand, each look with its own face and its own voice when wounded (you hear your own shouts too) |
 | Player hits | Works: a hit on the other player's avatar damages that player |
 | Vehicles | Works on one PC: both players in one car, seats with animations |
-| Death and revive | New, tested on one PC: a player at zero health falls to all fours instead of dying; the partner holds E beside them for 3.5 s to lift them. Nobody comes in time (40, 25, then 15 s): they wake up in the nearest open safe house. Both down: the host's game over, and loading a save takes both back |
+| Death and revive | New, tested on one PC: a player whose health really reaches zero falls onto their back like a wounded buddy instead of dying. The partner chooses: heal them (hold E, uses one syringe) or drag them to cover first (G). Nobody comes in time (40, 25, then 15 s): they wake up in the nearest open safe house. Both down: the host's game over, and loading a save takes both back |
 | Time of day | Synced from the host |
 | NPCs | The host runs all NPCs; the joiner shows them as puppets: movement, idle actions (sitting, smoking), mounted guns. Fights are rough (see issues) |
 | Enemies attacking the joiner | On by default since 2027-01-02 (`avai 0` on the host turns it off; needs the patched entity library): host NPCs shoot the joiner and the hits take the joiner's health, at outposts and in towns (the town alarm is shared: whoever breaks the ceasefire, both players are hunted, and NPCs nearer the joiner fight the joiner) |
@@ -77,9 +77,12 @@ between two PCs on different networks over Steam.
 - **Vehicles**: a car driven by one player moves for the other; the avatar gets in, drives and gets out with the
   game's animations; two players in one car. One PC.
 
-- **Downed and revive** (`downed 0` turns it off): a player at zero health collapses to all fours on both screens and a
-  timer runs. The partner stands within 3 m and holds E for 3.5 s; the player gets up with 40% health. See the table
-  above for what happens when nobody comes or both are down. One PC.
+- **Downed and revive** (`downed 0` turns it off): at zero health a player falls onto their back, weapon away, and
+  sees the sky; the other screen shows them lying like a wounded buddy, and a timer runs. The partner, within 3 m, either
+  holds E to heal (3.5 s and one syringe, 7 s without one; the player gets up with 40% health) or presses G to drag them:
+  walking without a weapon while the timer waits, G again to put them down. With a partner connected the last health bar
+  bleeds out over 15 s and can still be healed. See the table above for what happens when nobody comes or both are down.
+  One PC.
 
 ### The world and NPCs
 - **Time of day** follows the host.

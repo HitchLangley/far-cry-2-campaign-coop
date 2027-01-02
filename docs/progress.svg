@@ -58,10 +58,10 @@
 <text class="stat" x="46" y="414">66 h</text>
 <text class="muted small" x="46" y="435">AI-assisted development</text>
 <rect class="tile" x="230" y="380" width="182" height="70" rx="10"/>
-<text class="stat" x="244" y="414">928</text>
-<text class="muted small" x="244" y="435">game test runs (93 h)</text>
+<text class="stat" x="244" y="414">946</text>
+<text class="muted small" x="244" y="435">game test runs (94 h)</text>
 <rect class="tile" x="428" y="380" width="182" height="70" rx="10"/>
-<text class="stat" x="442" y="414">120</text>
+<text class="stat" x="442" y="414">121</text>
 <text class="muted small" x="442" y="435">commits</text>
 <rect class="tile" x="626" y="380" width="182" height="70" rx="10"/>
 <text class="stat" x="640" y="414">23</text>
