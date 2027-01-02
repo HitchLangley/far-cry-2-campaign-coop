@@ -41,6 +41,7 @@ host's `coop_auto.txt` (`worldsync join;...` for the joiner); `start-coop` adds 
 | `mshold <me\|avatar> <movement\|0>` | test: keep a body clip |
 | `dntie <right> <ahead> <up>`, `dnvdock <right> <ahead> <up> <turn>` | where the carried partner hangs; where the healer kneels beside the wounded player |
 | `dncarry <m/s> [right ahead up]`, `dnties <0\|1\|2>` | walking speed with a man on the shoulder and where the carried one watches from; test: tie the avatar like a carried man / the healer |
+| `dnleft <ms>`, `dneye <standing> <crouched> <ahead>` | test: time left until a downed player dies; where the dead player's camera sits on the partner |
 | `pairst` | log both bodies: clip, position, axes, and our camera |
 | `vmouse <dx> <dy>` | test: one mouse move inside the game, same rules as `vkey` |
 | `hitsync 0\|1` | hit sync between players and NPCs (default 1) |

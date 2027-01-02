@@ -10,7 +10,7 @@ Maintained by [HitchLangley](https://github.com/HitchLangley). Started from
 [MortyRei/fc2-coop-probe](https://github.com/MortyRei/fc2-coop-probe) (initial import, MIT);
 everything after that is developed here, on the `main` branch.
 
-<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 45% overall; joining 85%, partner avatar 85%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 68 h of AI-assisted development, 1018 game test runs, 123 commits."></p>
+<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 45% overall; joining 85%, partner avatar 85%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 69 h of AI-assisted development, 1032 game test runs, 124 commits."></p>
 
 The percentages are the maintainer's estimates (missions and world state weigh more in the overall figure); redraw with `python tools/make_progress_svg.py`.
 
@@ -25,7 +25,7 @@ over Steam. The newest work (enemies, NPC fights) has not been run on two PCs ye
 | Partner avatar | Works: 19 looks (the twelve mercenaries and seven others), walking and running animations, heading, weapons with switch animations, shots, reloading, grenade throw, malaria attacks (falls to all fours, takes the pill, gets up), the syringe and wound healing, doors, map and GPS in the hand, each look with its own face and its own voice when wounded (you hear your own shouts too) |
 | Player hits | Works: a hit on the other player's avatar damages that player |
 | Vehicles | Works on one PC: both players in one car, seats with animations |
-| Death and revive | New, tested on one PC: a player whose health really reaches zero falls onto their back like a wounded buddy instead of dying. The partner chooses: heal them (E, the game's own syringe scene, uses one syringe) or carry them to cover first (G). Nobody comes in time (40, 25, then 15 s): they wake up in the nearest open safe house. Both down: the host's game over, and loading a save takes both back |
+| Death and revive | New, tested on one PC: a player whose health really reaches zero falls onto their back like a wounded buddy instead of dying. The partner chooses: heal them (E, the game's own syringe scene, uses one syringe) or carry them to cover first (G). Nobody comes in time (40, 25, then 15 s): they are dead. The body stays where it fell, the dead player watches through the partner's eyes, and the partner brings them back at the medical box that appears on the wall of the nearest open safe house (E). Both down: the host's game over, and loading a save takes both back |
 | Time of day | Synced from the host |
 | NPCs | The host runs all NPCs; the joiner shows them as puppets: movement, idle actions (sitting, smoking), mounted guns. Fights are rough (see issues) |
 | Enemies attacking the joiner | On by default since 2027-01-02 (`avai 0` on the host turns it off; needs the patched entity library): host NPCs shoot the joiner and the hits take the joiner's health, at outposts and in towns (the town alarm is shared: whoever breaks the ceasefire, both players are hunted, and NPCs nearer the joiner fight the joiner) |
@@ -83,10 +83,16 @@ between two PCs on different networks over Steam.
   12 s without one; the wounded player sees the partner bend over and work on them, then gets up with 40% health - or
   presses G to carry them over the shoulder: slowly, without a weapon; the carried player watches from behind the
   partner's back. G again puts them down. The timer waits meanwhile. With a partner connected the last health bar
-  bleeds out over 15 s and can still be healed. See the table above for what happens when nobody comes or both are down.
-  One PC.
+  bleeds out over 15 s and can still be healed. One PC.
 
   <img src="docs/downed.jpg" width="640" alt="Carrying the partner over the shoulder, the same walk seen by the carried player, the healer seen by the wounded player, back on their feet">
+
+- **Dead**: when the timer runs out the body stays on the ground and the dead player sees what the partner sees, wherever
+  they go. A white medical box appears on the outer wall of the nearest open safe house; the partner presses E there and
+  the dead player wakes up inside with full health. If the partner leaves the game meanwhile, they wake up there on their
+  own. The dead host cannot save. Both down, or one dead and the other down: the host's game over. One PC.
+
+  <img src="docs/death.jpg" width="640" alt="The body on the ground, the dead player looking through the partner's eyes, the medical box on the safe house wall, awake inside">
 
 ### The world and NPCs
 - **Time of day** follows the host.
