@@ -238,12 +238,26 @@ function PickFriend {
 
 # ---- menu mode: the probe's Story Mode > Cooperative rows ----
 # bin\coop_menu_state.txt (written here, read by the probe; it exists while this script runs): line 1 the status the
-# menu shows, then "<host steamid><TAB><label>" per friend's game or "@play" once a host is taken; bin\coop_menu.txt (written by the probe, removed
+# menu shows, then "<host steamid><TAB><label>" per friend's game or "@play" once a host is taken (and "@world", see SaveCast); bin\coop_menu.txt (written by the probe, removed
 # here): host | join | pick <steamid> | cancel. The menu font has no Cyrillic, Steam names in it may show as "?".
 $menuReq = Join-Path $bin 'coop_menu.txt'; $menuStateFile = Join-Path $bin 'coop_menu_state.txt'
+# who is taken in a save: the player's character, then the buddies in the two slots (flags FDDD920D and D8F8D31A after the
+# name of each of the twelve; 01 01 = set). Seen in two saves against what the player knew, field names unknown.
+function SaveCast([string]$path) {
+    $t = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($path))
+    $n = [BitConverter]::ToInt32([Text.Encoding]::GetEncoding(28591).GetBytes($t.Substring(20, 4)), 0); $p = 24 + $n
+    $who = $t.Substring($p + 4, [int]$t[$p])
+    $b = foreach ($m in [regex]::Matches($t, 'player\.MainCharacter\.PawnPlayer\.([A-Za-z_]{3,31})\x00\x74\x0F\xEB\xC0')) {
+        $r = $t.Substring($m.Index, [Math]::Min(260, $t.Length - $m.Index))
+        if ($r.Contains("$([char]0x0D)$([char]0x92)$([char]0xDD)$([char]0xFD)$([char]1)$([char]1)") -or
+            $r.Contains("$([char]0x1A)$([char]0xD3)$([char]0xF8)$([char]0xD8)$([char]1)$([char]1)")) { $m.Groups[1].Value }
+    }
+    @($who) + @($b | Where-Object { $_ -and $_ -ne $who } | Select-Object -Unique -First 2)
+}
+$script:world = $null   # "@world ..." line for the menu: the host picked and who is taken in their save
 # -Play: a host is taken ("@play" line), so the probe shows the load rows even when Steam Join Game picked it
 function MenuState([string]$status, $hosts, [switch]$Play) {
-    $lines = @($status) + @($hosts | Where-Object { $_ } | ForEach-Object { "$($_.host)`t$($_.label)" }) + @(if ($Play) { '@play' })
+    $lines = @($status) + @($hosts | Where-Object { $_ } | ForEach-Object { "$($_.host)`t$($_.label)" }) + @(if ($Play) { '@play'; $script:world })
     $tmp = "$menuStateFile.tmp"
     [IO.File]::WriteAllText($tmp, ($lines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding $false))
     Move-Item $tmp $menuStateFile -Force
@@ -258,7 +272,7 @@ function MenuRequest {
 # waits in the game menu until the player hosts (returns 'host') or picks a friend's game (returns 'friend:<steamid>',
 # Join Game in Steam counts while the friends' list is open); makes the joiner's copy of the host's save the newest
 function MenuPick {
-    $out = Join-Path $runDir 'lobbies.json'; $lp = $null; $hosts = @(); $shown = $null
+    $out = Join-Path $runDir 'lobbies.json'; $lp = $null; $hosts = @(); $shown = $null; $script:world = $null
     MenuState ''
     Say 'waiting for Story Mode > Cooperative in the game' | Write-Host
     try {
@@ -303,6 +317,10 @@ function MenuPick {
                 if ($sv -and (Test-Path $sv) -and (-not $h.savehash -or (Sha8 $sv) -eq $h.savehash)) { (Get-Item $sv).LastWriteTime = Get-Date; $script:menuReady = "Continue loads $($h.save)" }
                 elseif ($h.save) { $script:menuReady = "Load $($h.save) (warning)" }
                 else { $script:menuReady = 'Load the host''s save' }
+                # the joiner chooses a character: the host's and their buddies are taken (without the host's save nobody is)
+                $cast = try { if ($sv -and (Test-Path $sv)) { SaveCast $sv } } catch { Say "WARNING: cannot read the characters in $($h.save): $_" | Write-Host }
+                $script:world = (@('@world', $h.host) + @($cast | Where-Object { $_ -match '^\w{1,31}$' })) -join ' '
+                Say "characters taken: $($cast -join ', ')" | Write-Host
                 # one Steam account (FC2COOP_LIST_EXTRA): our own lobby, which friend:<id> never finds - join it by id
                 if ($h.lobby -and ("$env:FC2COOP_LIST_EXTRA" -split ',') -contains "$($h.lobby)") { return "$($h.lobby)" }
                 return "friend:$($h.host)"

@@ -10,7 +10,7 @@ Maintained by [HitchLangley](https://github.com/HitchLangley). Started from
 [MortyRei/fc2-coop-probe](https://github.com/MortyRei/fc2-coop-probe) (initial import, MIT);
 everything after that is developed here, on the `main` branch.
 
-<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 45% overall; joining 85%, partner avatar 85%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 64 h of AI-assisted development, 892 game test runs, 116 commits."></p>
+<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 45% overall; joining 85%, partner avatar 85%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 64 h of AI-assisted development, 900 game test runs, 117 commits."></p>
 
 The percentages are the maintainer's estimates (missions and world state weigh more in the overall figure); redraw with `python tools/make_progress_svg.py`.
 
@@ -57,6 +57,11 @@ between two PCs on different networks over Steam.
 - **Looks of the avatar**: you see the other player as their own character. A joiner who plays from the host's save has the
   host's character, so their avatar becomes somebody else: one of seven strangers at random, kept for next time, or the name
   in `coop_skin.txt` next to the probe (for example `Josip_Idromeno`). Their own arms do not change yet. One PC.
+- **Choosing a character**: the first time you join a friend's game, the menu asks who you want to be. The host's character
+  and the host's two buddies (read from the save) are taken. The choice is kept for each host; "Your character" in the
+  same menu changes it. One PC, with the Steam side simulated.
+
+<p align="center"><img src="docs/choose-character.jpg" width="480" alt="The page in Story Mode where a joiner chooses a character; the taken ones are named on top"></p>
 - **Animated avatar**: walking, running, heading and aim from the other player, through the game's own network
   player code (it slid in an idle pose at the start). Two PCs.
 - **Weapons in the avatar's hands**, with the game's holster and draw animations when switching; the map and the GPS

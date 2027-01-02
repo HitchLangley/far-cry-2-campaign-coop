@@ -590,6 +590,7 @@ static void mis_dump(void);
 static int g_missync;
 static int *mis_wallet(void);
 static void skin_set(const char *n);
+static void vkey_cmd(int key, int ms);
 static int g_cflog;                  /* cflog 0|1: ceasefire research log (cf_tick) */
 static int g_almsync = 1;            /* almsync 0|1: the joiner's town alarm raises the host's (ALM1, cf_tick) */
 static DWORD g_alm_pending;           /* host: an ALM1 arrived and the host's town is not alarmed yet */
@@ -1498,6 +1499,9 @@ static void native_cmd(const char *ln)
         wchar_t w[160];
         if (MultiByteToWideChar(CP_UTF8, 0, ln + 7, -1, w, 160)) { w[159] = 0; notice_w(w); }
         logf_("notice: %s", ln + 7);
+    } else if (strncmp(ln, "vkey ", 5) == 0) {
+        unsigned key = 0; int ms = 80;
+        sscanf(ln + 5, "%x %d", &key, &ms); vkey_cmd(key, ms);
     } else if (strcmp(ln, "menuquit") == 0) {
         /* menuquit: leave for the main menu like the console's quitToMainMenu (test) */
         quit_to_menu("menuquit command");
@@ -5679,14 +5683,34 @@ static int skin_ok(const char *n)
 {
     return n[0] && strlen(n) < 32 && strspn(n, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789") == strlen(n);
 }
+/* coop_skin.txt: "<name>" is the look for any game, "<host steamid> <name>" the one picked in the menu for that host's game */
+static char g_skin_world[24];                  /* the host whose game we joined (start-coop's "@world" line), or empty */
 static void skin_file(int wr)
 {
-    char path[MAX_PATH], b[32] = "";
+    char path[MAX_PATH], text[2048] = "", ln[128], a[64], b[64], any[32] = "", here[32] = "";
     FILE *f;
+    int n;
     strcpy(path, g_natpath); strcpy(strrchr(path, '\\') + 1, "coop_skin.txt");
-    if (!(f = fopen(path, wr ? "wb" : "rb"))) return;
-    if (wr) fputs(g_skin, f);
-    else if (fscanf(f, "%31s", b) == 1 && skin_ok(b)) { strcpy(g_skin, b); logf_("skin: %s (coop_skin.txt)", g_skin); }
+    if ((f = fopen(path, "rb"))) {
+        while (fgets(ln, sizeof ln, f)) {
+            n = sscanf(ln, "%63s %63s", a, b);
+            if (n == 1 && skin_ok(a)) strcpy(any, a);
+            else if (n == 2 && skin_ok(b) && !strcmp(a, g_skin_world)) strcpy(here, b);
+            else if (n != 2 || !skin_ok(b)) continue;
+            /* kept when writing: every line but the one being replaced */
+            if ((n == 1 ? g_skin_world[0] != 0 : strcmp(a, g_skin_world) != 0) && strlen(text) + strlen(ln) + 64 < sizeof text)
+                snprintf(text + strlen(text), sizeof text - strlen(text), n == 1 ? "%s\r\n" : "%s %s\r\n", a, b);
+        }
+        fclose(f);
+    }
+    if (!wr) {
+        strcpy(g_skin, g_skin_world[0] && here[0] ? here : any);
+        logf_("skin: %s (coop_skin.txt%s%s)", g_skin[0] ? g_skin : "none chosen", g_skin_world[0] ? ", host " : "", g_skin_world);
+        return;
+    }
+    if (!(f = fopen(path, "wb"))) return;
+    fputs(text, f);
+    if (g_skin[0]) fprintf(f, g_skin_world[0] ? "%s %s\r\n" : "%s%s\r\n", g_skin_world, g_skin);
     fclose(f);
 }
 static void skin_set(const char *n)            /* "own" = our character again */
@@ -5719,12 +5743,12 @@ static void skin_tick(DWORD now)
         strcpy(g_skin_own, !strcmp(d, "PawnPlayer") || !skin_ok(d) ? "Warren_Clyde" : d);     /* the plain archetype is Warren */
         logf_("skin: our character is %s (%s)", g_skin_own, out);
     }
-    if (!g_skin[0] && g_npc_role == 2 && !strcmp(g_skin_own, g_peer_skin)) {
+    if (g_npc_role == 2 && !strcmp(g_skin[0] ? g_skin : g_skin_own, g_peer_skin)) {     /* no twins */
         LARGE_INTEGER q;
         QueryPerformanceCounter(&q);
         strcpy(g_skin, g_skin_strangers[(unsigned)(q.QuadPart >> 4) % (sizeof g_skin_strangers / sizeof *g_skin_strangers)]);
         skin_file(1);
-        logf_("skin: the host is %s too, so we look like %s", g_skin_own, g_skin);
+        logf_("skin: the host is %s too, so we look like %s", g_peer_skin, g_skin);
     }
     memset(&k, 0, sizeof k);
     k.magic = SKN_MAGIC; strcpy(k.name, g_skin[0] ? g_skin : g_skin_own);
@@ -8778,11 +8802,23 @@ static int __cdecl h_gettop(void *L)
  * action, which the clear deletes). Once the page has not updated for a second (left), it starts at the top again.
  * Bridge to start-coop.ps1 -Role menu: we write bin\coop_menu.txt (host | join | pick <steamid> | cancel), it writes
  * bin\coop_menu_state.txt (UTF-8: line 1 the status, then "<steamid>\t<label>" per friend's game found, or "@play"
- * once a host is taken - Steam Join Game picks one without a row, so the friends page must follow the file). */
+ * once a host is taken - Steam Join Game picks one without a row, so the friends page must follow the file; then also
+ * "@world <host steamid> <host's character> <buddy> <buddy>", for the page where the joiner chooses a character). */
 #define SM_VT    0xEBB120
 #define SM_ROWS  0x8C9C50
 #define MM_MAXH  4
-enum { MM_TOP, MM_SP, MM_COOP, MM_FRIENDS, MM_PLAY };
+enum { MM_TOP, MM_SP, MM_COOP, MM_FRIENDS, MM_PLAY, MM_LOOK, MM_LOOK2 };
+#define MM_NMERC 12                      /* the first rows of g_mm_looks: the mercenaries; the rest are on the second page */
+#define MM_LOOK0 40                      /* row codes: 39 = by chance, 40 + i = g_mm_looks[i] */
+static const struct { const char *name; const wchar_t *label; } g_mm_looks[] = {
+    { "Marty_Alencar", L"Marty Alencar" }, { "Josip_Idromeno", L"Josip Idromeno" }, { "Warren_Clyde", L"Warren Clyde" }, { "Paul_Ferenc", L"Paul Ferenc" },
+    { "Quarbani_Singh", L"Quarbani Singh" }, { "Andre_Hyppolite", L"Andre Hyppolite" }, { "Hakim_Echebbi", L"Hakim Echebbi" }, { "Frank_Bilders", L"Frank Bilders" },
+    { "Xianyong_Bai", L"Xianyong Bai" }, { "Flora_Guillen", L"Flora Guillen" }, { "Michele_Dachss", L"Michele Dachss" }, { "Nasreen_Davar", L"Nasreen Davar" },
+    { "SoF_Generic", L"Special forces soldier" }, { "PoliceOfficer", L"Police officer" }, { "CabDriver", L"Cab driver" }, { "APR_Informant", L"APR informant" },
+    { "XOD_Instructor", L"Instructor" }, { "Chief_Gendarme", L"Chief gendarme" }, { "Radio_DJ", L"Radio DJ" } };
+#define MM_NLOOKS ((int)(sizeof g_mm_looks / sizeof *g_mm_looks))
+static int g_mm_join, g_mm_asked;        /* joining a friend (not hosting); the character page was shown for this host */
+static char g_mm_taken[3][32];           /* "@world": the host's character, then their buddies */
 static void *g_mm_rows, *g_mm_update;    /* trampoline to FUN_108c9c50, the page's own update */
 static void *g_mm_vt[8];                 /* Quit action vtable with our slot 5 */
 static int g_mm_sub;
@@ -8853,6 +8889,15 @@ static int mm_poll(int force)
         if (*ln && ln[strlen(ln) - 1] == '\r') ln[strlen(ln) - 1] = 0;
         if (n == 0) { MultiByteToWideChar(CP_UTF8, 0, ln, -1, g_mm_status, 96); g_mm_status[95] = 0; continue; }
         if (!strcmp(ln, "@play")) { g_mm_play = 1; continue; }
+        if (!strncmp(ln, "@world ", 7)) {
+            char sid[24] = "";
+            /* still the line of the game we just left, until start-coop writes the file again */
+            if (g_mm_sub == MM_COOP || (g_mm_sub == MM_PLAY && !g_mm_join)) continue;
+            memset(g_mm_taken, 0, sizeof g_mm_taken);
+            sscanf(ln + 7, "%23s %31s %31s %31s", sid, g_mm_taken[0], g_mm_taken[1], g_mm_taken[2]);
+            if (strcmp(sid, g_skin_world)) { strcpy(g_skin_world, sid); g_skin_read = 1; skin_file(0); }
+            continue;
+        }
         if (!(tab = strchr(ln, '\t')) || tab == ln || g_mm_nh >= MM_MAXH) continue;
         *tab = 0;
         lstrcpynA(g_mm_hid[g_mm_nh], ln, 24);
@@ -8861,6 +8906,33 @@ static int mm_poll(int force)
         g_mm_nh++;
     }
     return 1;
+}
+static int mm_taken(const char *name)
+{
+    int k;
+    for (k = 0; k < 3; k++) if (!strcmp(name, g_mm_taken[k])) return 1;
+    return 0;
+}
+static const wchar_t *mm_look_label(void)
+{
+    int k;
+    for (k = 0; k < MM_NLOOKS; k++) if (!strcmp(g_skin, g_mm_looks[k].name)) return g_mm_looks[k].label;
+    return L"by chance";
+}
+static void mm_look_rows(void *page, int from, int to)
+{
+    wchar_t t[64];
+    for (; from < to; from++) {
+        if (mm_taken(g_mm_looks[from].name)) continue;
+        _snwprintf(t, 64, L"%ls%ls", g_mm_looks[from].label, !strcmp(g_skin, g_mm_looks[from].name) ? L" (now)" : L"");
+        t[63] = 0;
+        mm_add(page, t, MM_LOOK0 + from, 1);
+    }
+}
+static void mm_world_left(void)
+{
+    g_mm_join = g_mm_asked = 0; g_skin_world[0] = 0; g_skin[0] = 0; g_skin_read = 0;
+    memset(g_mm_taken, 0, sizeof g_mm_taken);
 }
 static void __attribute__((thiscall)) mm_rows(void *page)
 {
@@ -8886,12 +8958,41 @@ static void __attribute__((thiscall)) mm_rows(void *page)
         mm_add(page, g_mm_status[0] ? g_mm_status : L"Looking for friends' games...", 6, 0);
         mm_add(page, L"Back", 4, 1);
         break;
+    case MM_LOOK: {
+        /* the page shows 12 rows and nothing tells that it scrolls: who is taken goes into the title instead of grey rows */
+        wchar_t t[96] = L"Choose your character";
+        int q = 0;
+        for (k = 0; k < 3; k++) if (g_mm_taken[k][0]) {
+            _snwprintf(t + wcslen(t), 95 - wcslen(t), L"%ls%.*hs", q ? L", " : (wcscpy(t, L"Taken: "), L""), (int)strcspn(g_mm_taken[k], "_"), g_mm_taken[k]);
+            q++;
+        }
+        mm_add(page, t, 6, 0);
+        if (q < 2) mm_add(page, L"Other people...", 9, 1);
+        mm_look_rows(page, 0, MM_NMERC);
+        if (q >= 2) mm_add(page, L"Other people...", 9, 1);
+        break; }
+    case MM_LOOK2:
+        mm_add(page, L"Choose your character", 6, 0);
+        mm_look_rows(page, MM_NMERC, MM_NLOOKS);
+        mm_add(page, L"Any of these", MM_LOOK0 - 1, 1);
+        mm_add(page, L"Mercenaries...", 8, 1);
+        break;
     default:   /* MM_PLAY: the game's own rows to load the save, our status, a way out */
+        if (g_mm_join && !g_mm_play) {       /* start-coop has not taken the host yet: nothing to load */
+            mm_add(page, g_mm_status[0] ? g_mm_status : L"Joining the host...", 6, 0);
+            mm_add(page, L"Stop co-op", 5, 1);
+            break;
+        }
         ((void (__attribute__((thiscall)) *)(void *))g_mm_rows)(page);
         if (g_mm_status[0]) mm_add(page, g_mm_status, 6, 0);
+        if (g_mm_join && g_skin_world[0]) {
+            wchar_t t[64];
+            _snwprintf(t, 64, L"Your character: %ls", mm_look_label()); t[63] = 0;
+            mm_add(page, t, 8, 1);
+        }
         mm_add(page, L"Stop co-op", 5, 1);
     }
-    if (g_mm_sub != MM_SP && g_mm_sub != MM_PLAY) *(int *)((BYTE *)page + 0x204) = -1;   /* the New Story row */
+    if (g_mm_sub != MM_SP && (g_mm_sub != MM_PLAY || (g_mm_join && !g_mm_play))) *(int *)((BYTE *)page + 0x204) = -1;   /* the New Story row */
     /* the end of FUN_108c9c50: give the list the input focus (without it no row is highlighted, Enter does nothing) */
     ((void (__attribute__((thiscall)) *)(void *, int, void *))(g_base + 0xAA5180))(*(void **)((BYTE *)page + 0x14), 0, *(void **)((BYTE *)page + 8));
 }
@@ -8917,18 +9018,29 @@ static void __attribute__((thiscall)) mm_update(void *page, void *dt)
         if (mm_poll(0) && g_mm_sub >= MM_COOP) {
             /* Steam Join Game picks the host without a row: go to the load rows like a pick */
             if (g_mm_play && g_mm_sub == MM_FRIENDS) { logf_("menu: host taken by start-coop (Steam Join Game)"); g_mm_sub = MM_PLAY; }
-            mm_rebuild(page);
+            /* first time in this host's game, or our character is taken there: choose one */
+            if (g_mm_join && g_mm_play && g_skin_world[0] && !g_mm_asked && g_mm_sub == MM_PLAY) {
+                g_mm_asked = 1;
+                if (!g_skin[0] || mm_taken(g_skin)) { logf_("menu: choose a character (now %s, taken %s %s %s)", g_skin[0] ? g_skin : "none", g_mm_taken[0], g_mm_taken[1], g_mm_taken[2]); g_mm_sub = MM_LOOK; mm_rebuild(page); return; }
+            }
+            if (g_mm_sub < MM_LOOK) mm_rebuild(page);   /* a new status must not move the cursor in the list */
         }
         return;
     }
     logf_("menu: row %ld chosen (page %d)", c, g_mm_sub);
     if (c == 7) g_mm_sub = MM_SP;
     else if (c == 1) g_mm_sub = MM_COOP;
-    else if (c == 2) { mm_request("host"); g_mm_sub = MM_PLAY; }
-    else if (c == 3) { mm_request("join"); g_mm_sub = MM_FRIENDS; }
+    else if (c == 2) { mm_world_left(); mm_request("host"); g_mm_sub = MM_PLAY; }
+    else if (c == 3) { mm_world_left(); g_mm_join = 1; mm_request("join"); g_mm_sub = MM_FRIENDS; }
+    else if (c == 8) g_mm_sub = MM_LOOK;
+    else if (c == 9) g_mm_sub = MM_LOOK2;
+    else if (c >= MM_LOOK0 - 1 && c < MM_LOOK0 + MM_NLOOKS) {
+        skin_set(c < MM_LOOK0 ? g_skin_strangers[GetTickCount() / 16 % (sizeof g_skin_strangers / sizeof *g_skin_strangers)] : g_mm_looks[c - MM_LOOK0].name);
+        g_mm_sub = MM_PLAY;
+    }
     else if (c == 4) { if (g_mm_sub == MM_FRIENDS) mm_request("cancel"); g_mm_sub = g_mm_sub == MM_FRIENDS ? MM_COOP : MM_TOP; }
-    else if (c == 5) { mm_request("cancel"); g_mm_sub = MM_COOP; }
-    else if (c >= 10 && c < 10 + g_mm_nh) { snprintf(req, sizeof req, "pick %s", g_mm_hid[c - 10]); mm_request(req); g_mm_sub = MM_PLAY; }
+    else if (c == 5) { mm_world_left(); mm_request("cancel"); g_mm_sub = MM_COOP; }
+    else if (c >= 10 && c < 10 + g_mm_nh) { snprintf(req, sizeof req, "pick %s", g_mm_hid[c - 10]); mm_request(req); g_mm_play = 0; g_mm_sub = MM_PLAY; }
     else return;
     mm_rebuild(page);
 }
@@ -8996,9 +9108,76 @@ static DWORD WINAPI watcher(LPVOID p)
 
 /* real dinput8 */
 static FARPROC g_real;
-__declspec(naked) HRESULT WINAPI DirectInput8Create(HINSTANCE a, DWORD b, REFIID c, LPVOID *d, LPUNKNOWN e)
+/* vkey <DIK code, hex> [ms] (test copies only: needs the file coop_vkeys.txt next to the probe when the game starts): one key
+ * press through the game's own DirectInput keyboard, also while its window is in the background. Only while a press is under
+ * way do the two reads below return anything but the real keyboard's answer. */
+static void *g_vk_dev;
+static HRESULT (WINAPI *o_did_state)(void *, DWORD, void *), (WINAPI *o_did_data)(void *, DWORD, DWORD *, DWORD *, DWORD);
+static HRESULT (WINAPI *o_di_create)(void *, const GUID *, void **, void *);
+static volatile LONG g_vk_key, g_vk_stage, g_vk_ns, g_vk_nd;   /* stage 1: press to report, 2: held, 3: release to report */
+static DWORD g_vk_until;
+static void vkey_cmd(int key, int ms)
 {
-    __asm__ __volatile__("jmp *%0" : : "m"(g_real));
+    if (!g_vk_dev) { logf_("vkey: no keyboard (coop_vkeys.txt missing at start?)"); return; }
+    logf_("vkey: %02x for %d ms (reads so far: state %ld, data %ld, last stage %ld)", key, ms, g_vk_ns, g_vk_nd, g_vk_stage);
+    g_vk_key = key & 255; g_vk_until = GetTickCount() + ms; g_vk_stage = 1;
+}
+static HRESULT WINAPI h_did_state(void *dev, DWORD n, void *buf)
+{
+    HRESULT r = o_did_state(dev, n, buf);
+    if (dev != g_vk_dev || n != 256) return r;
+    g_vk_ns++;
+    if (!g_vk_stage) return r;
+    if (FAILED(r)) memset(buf, 0, n);
+    if ((int)(GetTickCount() - g_vk_until) < 0) ((BYTE *)buf)[g_vk_key] = 0x80;
+    else if (!g_vk_nd) g_vk_stage = 0;             /* this game reads states only */
+    return S_OK;
+}
+static HRESULT WINAPI h_did_data(void *dev, DWORD sz, DWORD *od, DWORD *cnt, DWORD fl)
+{
+    LONG st;
+    if (dev != g_vk_dev) return o_did_data(dev, sz, od, cnt, fl);
+    g_vk_nd++;
+    st = g_vk_stage;
+    if (st == 2 && (int)(GetTickCount() - g_vk_until) >= 0) st = g_vk_stage = 3;
+    if (!st) return o_did_data(dev, sz, od, cnt, fl);
+    if (st == 2 || !od || !cnt || !*cnt || sz < 16) { if (cnt) *cnt = 0; return S_OK; }
+    memset(od, 0, sz);
+    od[0] = g_vk_key; od[1] = st == 1 ? 0x80 : 0; od[2] = GetTickCount(); od[3] = g_vk_nd;
+    *cnt = 1;
+    if (!(fl & 1)) g_vk_stage = st == 1 ? 2 : 0;   /* DIGDD_PEEK leaves it */
+    return S_OK;
+}
+static void *vt_set(void *obj, int slot, void *fn)
+{
+    void **vt = *(void ***)obj, *o = vt[slot];
+    DWORD old;
+    if (o == fn || !VirtualProtect(vt + slot, 4, PAGE_EXECUTE_READWRITE, &old)) return NULL;
+    vt[slot] = fn;
+    VirtualProtect(vt + slot, 4, old, &old);
+    return o;
+}
+static HRESULT WINAPI h_di_create(void *di, const GUID *g, void **dev, void *outer)
+{
+    HRESULT r = o_di_create(di, g, dev, outer);
+    void *o;
+    if (SUCCEEDED(r) && g->Data1 == 0x6F1D2B61) {  /* GUID_SysKeyboard */
+        if ((o = vt_set(*dev, 9, (void *)h_did_state))) o_did_state = o;
+        if ((o = vt_set(*dev, 10, (void *)h_did_data))) o_did_data = o;
+        if (o_did_state && o_did_data) g_vk_dev = *dev;
+        logf_("vkey: keyboard %p", *dev);
+    }
+    return r;
+}
+HRESULT WINAPI DirectInput8Create(HINSTANCE a, DWORD b, REFIID c, LPVOID *d, LPUNKNOWN e)
+{
+    HRESULT r = g_real ? ((HRESULT (WINAPI *)(HINSTANCE, DWORD, REFIID, LPVOID *, LPUNKNOWN))g_real)(a, b, c, d, e) : E_FAIL;
+    char path[MAX_PATH];
+    void *o;
+    GetModuleFileNameA(g_self, path, MAX_PATH);
+    strcpy(strrchr(path, '\\') + 1, "coop_vkeys.txt");
+    if (SUCCEEDED(r) && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES && (o = vt_set(*d, 3, (void *)h_di_create))) o_di_create = o;
+    return r;
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
