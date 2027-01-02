@@ -585,6 +585,10 @@ static int g_npcfire = 1;   /* npcfire 0|1: puppets replay the host's trigger pu
 static int g_npcfirevar = 1;  /* npcfirevar 0 block only | 1 + event 0x121ADE93 | 2 + request FUN_1012F130 | 3 + both (research: which call crashes) */
 static int g_npcnofire;  /* npcnofire 0|1 (test): puppets on the joiner do not fire */
 static int g_avai = 0, g_avai_missing;  /* avai 0|1 (experiment, off): on the host the avatar is coop.PawnPlayerAI (AI component; needs the make_avatar_ai.py patch). NPCs still ignored it */
+static int g_mislog = 1;             /* mislog 0|1|2: mission log (mis_install) */
+static void mis_dump(void);
+static int g_missync;
+static int *mis_wallet(void);
 static int g_cflog;                  /* cflog 0|1: ceasefire research log (cf_tick) */
 static int g_almsync = 1;            /* almsync 0|1: the joiner's town alarm raises the host's (ALM1, cf_tick) */
 static DWORD g_alm_pending;           /* host: an ALM1 arrived and the host's town is not alarmed yet */
@@ -1876,6 +1880,16 @@ static void native_cmd(const char *ln)
         g_spinlog = n; logf_("spinlog %d", n);
     } else if (sscanf(ln, "avai %d", &n) == 1) {
         g_avai = n; g_avai_missing = 0; logf_("avai %d (next avatar spawn)", n);
+    } else if (sscanf(ln, "mislog %d", &n) == 1) {
+        g_mislog = n; logf_("mislog %d", n);
+    } else if (sscanf(ln, "missync %d", &n) == 1) {
+        g_missync = n; logf_("missync %d", n);
+    } else if (sscanf(ln, "misdia %d", &n) == 1) {      /* find or spend diamonds with the game's own functions */
+        int *w = mis_wallet(), old = w ? *w : 0;
+        if (w) ((void (__attribute__((thiscall)) *)(void *, int))(g_base + (n < 0 ? 0x66B760 : 0x66B660)))(w - 4, n < 0 ? -n : n);
+        logf_("misdia %d: %d -> %d", n, old, w ? *w : -1);
+    } else if (!strncmp(ln, "misdump", 7)) {
+        mis_dump();
     } else if (sscanf(ln, "cflog %d", &n) == 1) {
         g_cflog = n; logf_("cflog %d", n);
     } else if (sscanf(ln, "agentlist %d", &n) == 1) {
@@ -6131,23 +6145,27 @@ static void __attribute__((thiscall)) map_hook(BYTE *self, void *dt)
 }
 /* FUN_10553470 (link component +0x78 of an entity that leaves the world) unlinks its children until none is left, each with
  * FUN_104e01d0. That does nothing for a child that is no longer in the world or has lost its link flag (+0x70 & 0x400): our
- * arrow on the map model. The game then hung for good while loading a save. Such children are taken off the list here first */
+ * arrow on the map model. The game then hung for good while loading a save. The same loop runs here first, and a child that
+ * the game did not unlink is taken off the list */
 static void *g_unlink_orig;
 static void __fastcall unlink_hook(BYTE *lk)
 {
-    BYTE **ch = *(BYTE ***)(lk + 0x2C);
-    unsigned i, j, n = *(unsigned *)(lk + 0x30);
-    for (i = j = 0; i < n && ch; i++) {
-        BYTE *c = *(BYTE **)(ch[i] + 0xC), *o = NULL;
-        void *hd = NULL;
-        unsigned long long id = c ? *(unsigned long long *)(c + 8) : 0;
-        if (c) o = entity_obj(id, &hd);
-        if (o) ((eflush_t)(g_base + 0x4DD4F0))(o);
-        if (hd) (*(int *)((BYTE *)hd + 8))--;
-        if (o && *(unsigned *)(o + 0x70) & 0x400) ch[j++] = ch[i];
-        else logf_("unlink: child %llu (%s) taken off the list, the game would wait for it forever", id, o ? "no link flag" : "gone");
+    BYTE *par = *(BYTE **)(*(BYTE **)(lk + 8) + 0xC);
+    unsigned n;
+    while (par && (n = *(unsigned *)(lk + 0x30)) != 0) {
+        BYTE *c = *(BYTE **)((*(BYTE ***)(lk + 0x2C))[n - 1] + 0xC);
+        unsigned lo = 0, hi = 0;
+        if (c) {
+            ((eflush_t)(g_base + 0x4DD4F0))(c);
+            lo = *(unsigned *)(c + 8); hi = *(unsigned *)(c + 12);
+            ((eflush_t)(g_base + 0x4DD4F0))(par);
+            ((void (__attribute__((thiscall)) *)(BYTE *, unsigned, unsigned))(g_base + 0x4E01D0))(par, lo, hi);
+        }
+        if (*(unsigned *)(lk + 0x30) < n) continue;
+        logf_("unlink: child %llu (%s) taken off the list, the game would wait for it forever", ((unsigned long long)hi << 32) | lo,
+              !c ? "gone" : *(BYTE **)(par + 0x78) != lk ? "not this parent's component" : *(unsigned *)(c + 0x70) & 0x400 ? "linked" : "no link flag");
+        *(unsigned *)(lk + 0x30) = n - 1;
     }
-    if (j < n && ch) *(unsigned *)(lk + 0x30) = j;
     ((void (__fastcall *)(BYTE *))g_unlink_orig)(lk);
 }
 static void unlink_install(void)
@@ -7168,6 +7186,462 @@ static void sig_tick(DWORD now)
     if (g_sig_seq && now - g_sig_new_t < 250 && now - g_sig_sent_t >= 100) { sig_send(); g_sig_sent_t = now; }
 }
 
+/* ---- missions (read only so far). CFCXMissionManager, found like the Lua GetFCXMissionManager does (4DBB80 on [1644D74]
+ * with the key 1649EBC). Layout: +0x40 act; story missions +0x44 / count +0x48 (0x50 bytes each), faction missions +0x5C / +0x60
+ * (0x54), buddy missions +0x88 / +0x8C (0x50); each: +4 act, +8 name (std::string), +0x40 completed; faction missions also
+ * +0x44 faction, +0x4C briefing heard, +0x4D accepted, +0x4E subverted; +0x174 what runs now (0 nothing, 1 missions on offer,
+ * 2 story, 3 faction, 4 buddy), +0x178 its index. The world script (MASTER_World1) listens to broadcast messages
+ * ("LibraryMission_Accepted" and the like) and takes the mission from Globals.MASTER_GameGlobals.AcceptedMissionID.
+ * mislog 0|1|2: 1 logs the calls below on both copies, 2 also every connection of the mission scripts. ---- */
+typedef struct { void *al; union { char b[16]; const char *p; } u; unsigned len, cap; } GStr;   /* MSVC std::string, 28 bytes */
+static void *g_mis_o[16];
+static const char *gs_c(const GStr *s)
+{
+    const char *p;
+    if (IsBadReadPtr(s, sizeof *s) || s->len > 200) return "?";
+    p = s->cap >= 16 ? s->u.p : s->u.b;
+    return IsBadReadPtr(p, s->len + 1) ? "?" : p;
+}
+static BYTE *mis_mgr(void)
+{
+    void *o = *(void **)(g_base + 0x1644D74);
+    BYTE *m;
+    if (!o || !*(int *)(g_base + 0x1649EAC)) return NULL;
+    m = ((BYTE *(__attribute__((thiscall)) *)(void *, void *, int))(g_base + 0x4DBB80))(o, g_base + 0x1649EBC, 1);
+    return m && !IsBadReadPtr(m, 0x190) ? m : NULL;
+}
+typedef struct { int ofs, size; const char *kind; } MisArr;
+static const MisArr g_mis_arr[3] = { { 0x44, 0x50, "story" }, { 0x5C, 0x54, "faction" }, { 0x88, 0x50, "buddy" } };
+static BYTE *mis_entry(BYTE *m, int k, unsigned i)
+{
+    BYTE *a = *(BYTE **)(m + g_mis_arr[k].ofs);
+    unsigned n = *(unsigned *)(m + g_mis_arr[k].ofs + 4);
+    return a && i < n && n < 64 && !IsBadReadPtr(a + i * g_mis_arr[k].size, g_mis_arr[k].size) ? a + i * g_mis_arr[k].size : NULL;
+}
+static void mis_cur(char *b, size_t n)
+{
+    BYTE *m = mis_mgr(), *e;
+    int t = m ? *(int *)(m + 0x174) : 0;
+    unsigned i = m ? m[0x178] : 0;
+    e = m && t >= 2 && t <= 4 ? mis_entry(m, t - 2, i) : NULL;
+    if (!m) snprintf(b, n, "no manager");
+    else if (e) snprintf(b, n, "act %d, %s %s", m[0x40], g_mis_arr[t - 2].kind, gs_c((GStr *)(e + 8)));
+    else snprintf(b, n, "act %d, %s", m[0x40], t == 1 ? "missions on offer" : t ? "?" : "nothing");
+}
+static void mis_dump(void)
+{
+    BYTE *m = mis_mgr(), *e;
+    char cur[96], ln[900];
+    int k, o;
+    unsigned i;
+    mis_cur(cur, sizeof cur);
+    logf_("mis: now %s", cur);
+    for (k = 0; m && k < 3; k++) {
+        for (o = 0, i = 0, ln[0] = 0; (e = mis_entry(m, k, i)) && o < (int)sizeof ln - 60; i++)
+            o += snprintf(ln + o, sizeof ln - o, " %s:%d%s", gs_c((GStr *)(e + 8)), e[4], e[0x40] ? "+" : "");
+        logf_("mis: %s%s", g_mis_arr[k].kind, ln);
+    }
+    for (i = 0; m && (e = mis_entry(m, 1, i)); i++)
+        if (e[0x4C] || e[0x4D] || e[0x4E]) logf_("mis: %s faction %d heard %d accepted %d subverted %d", gs_c((GStr *)(e + 8)), *(int *)(e + 0x44), e[0x4C], e[0x4D], e[0x4E]);
+}
+static int mis_guest(void);
+static void mis_capture(int kind, int a, unsigned x, unsigned long long id, const char *s);
+static void mis_epoch_new(void);
+static void mis_guest_take(void);
+static BYTE *g_dom_mgr;
+#define MISLOG(...) do { if (g_mislog) { char cu_[96]; mis_cur(cu_, sizeof cu_); logf_("mis: " __VA_ARGS__); logf_("mis:   (%s)", cu_); } } while (0)
+#define MIS_STR_HOOK(fn, i, what) \
+static void __attribute__((thiscall)) fn(BYTE *m, GStr s) \
+{ int drop_ = mis_guest(); MISLOG(what " %s%s", gs_c(&s), drop_ ? " (our script, dropped)" : ""); if (drop_) return; ((void (__attribute__((thiscall)) *)(BYTE *, GStr))g_mis_o[i])(m, s); }
+MIS_STR_HOOK(mis_h_cur, 0, "SetCurrentMission")
+MIS_STR_HOOK(mis_h_done, 1, "MissionCompleted")
+MIS_STR_HOOK(mis_h_reward, 2, "GiveMissionReward")
+MIS_STR_HOOK(mis_h_buddy, 3, "ActivateBuddyMission")
+static void __attribute__((thiscall)) mis_h_lib(BYTE *m, unsigned st, GStr s)
+{
+    MISLOG("SetLibraryMissionState %s %s", st == *(unsigned *)(g_base + 0xF9B9E4) ? "Accepted" : st == *(unsigned *)(g_base + 0xF9B9EC) ? "HeardBriefing" : "Subverted", gs_c(&s));
+    if (mis_guest()) return;
+    ((void (__attribute__((thiscall)) *)(BYTE *, unsigned, GStr))g_mis_o[4])(m, st, s);
+}
+static void __attribute__((thiscall)) mis_h_set(BYTE *m, int t, int i)
+{
+    if (*(int *)(m + 0x174) != t || m[0x178] != (BYTE)i) { MISLOG("state -> %d, index %d (from D+%lx), before:", t, i & 255, (unsigned long)((DWORD)__builtin_return_address(0) - (DWORD)g_base)); }
+    if ((DWORD)__builtin_return_address(0) - (DWORD)g_base == 0x752FAF) mis_epoch_new();      /* the manager starts afresh: a load */
+    ((void (__attribute__((thiscall)) *)(BYTE *, int, int))g_mis_o[5])(m, t, i);
+}
+static void __cdecl mis_h_obj(GStr s, int pop)
+{
+    MISLOG("objective '%s' popup %d", gs_c(&s), pop & 255);
+    if (mis_guest()) { logf_("mis:   our script, dropped"); return; }
+    mis_capture(3, (pop & 255) != 0, 0, 0, gs_c(&s));
+    ((void (__cdecl *)(GStr, int))g_mis_o[6])(s, pop);
+}
+static void __attribute__((thiscall)) mis_h_push(BYTE *self, const char *sec, const char *type, const char *text, int a, int b, float t)
+{
+    MISLOG("popup section '%s' type %p text '%s' %.1f s", sec && !IsBadReadPtr(sec, 4) ? sec : "?", type, text && !IsBadReadPtr(text, 4) ? text : "?", t);
+    ((void (__attribute__((thiscall)) *)(BYTE *, const char *, const char *, const char *, int, int, float))g_mis_o[7])(self, sec, type, text, a, b, t);
+}
+static void __attribute__((thiscall)) mis_h_ev(BYTE *self, unsigned lo, unsigned hi, unsigned ev)
+{
+    int mark = ev == 0x7F9A0D10u || ev == 0x9AA93670u || ev == 0xEEC7CC3Eu;
+    g_dom_mgr = self;
+    if (!lo && !hi) return;
+    if (g_mislog) {
+        const char *n = ev == 0x7F9A0D10u ? "map marker on" : ev == 0x9AA93670u ? "map marker off" :
+                        ev == 0xEEC7CC3Eu ? "map marker available" : ev == 0x25CABFC2u ? "scene starts" :
+                        ev == 0xD1558A5Du ? "scene stops" : NULL;
+        unsigned long long id = ((unsigned long long)hi << 32) | lo;
+        if (n) logf_("mis: %s: entity %llu", n, id); else if (g_mislog > 1) logf_("mis: event %08x to %llu", ev, id);
+    }
+    if (mark && mis_guest()) return;
+    mis_capture(1, 0, ev, ((unsigned long long)hi << 32) | lo, NULL);
+    ((void (__attribute__((thiscall)) *)(BYTE *, unsigned, unsigned, unsigned))g_mis_o[8])(self, lo, hi, ev);
+}
+static void *__attribute__((thiscall)) mis_h_spawn(BYTE *self, void *out, const char *script)
+{
+    if (g_mislog) logf_("mis: script starts: %s", script && !IsBadReadPtr(script, 4) ? script : "?");
+    return ((void *(__attribute__((thiscall)) *)(BYTE *, void *, const char *))g_mis_o[9])(self, out, script);
+}
+static void __attribute__((thiscall)) mis_h_dia(BYTE *c, int n)
+{
+    MISLOG("diamonds %+d (from D+%lx)", n, (unsigned long)((DWORD)__builtin_return_address(0) - (DWORD)g_base));
+    ((void (__attribute__((thiscall)) *)(BYTE *, int))g_mis_o[10])(c, n);
+}
+static void __attribute__((thiscall)) mis_h_trace(BYTE *self, const char *doc, const char *from, const char *to, void *a, void *b)
+{
+    if (g_mislog > 1) { const char *d = doc ? strrchr(doc, '@') : NULL; logf_("mis: %.40s: %s -> %s", d ? d : "", from ? from : "", to ? to : ""); }
+    ((void (__attribute__((thiscall)) *)(BYTE *, const char *, const char *, const char *, void *, void *))g_mis_o[11])(self, doc, from, to, a, b);
+}
+static BYTE *g_lay_mgr, *g_lay_last;
+static void lay_hook(BYTE *o);
+static void *__attribute__((thiscall)) mis_h_layer(BYTE *self, const char *name)
+{
+    void *r = ((void *(__attribute__((thiscall)) *)(BYTE *, const char *))g_mis_o[12])(self, name);
+    g_lay_mgr = self; g_lay_last = r;
+    if (r) lay_hook(r);
+    if (name && !IsBadReadPtr(name, 2) && !strcmp(name, "x")) return r;
+    if (g_mislog) logf_("mis: layer %s asked for (%s)", name && !IsBadReadPtr(name, 4) ? name : "?", r ? "found" : "not found");
+    return r;
+}
+/* Lua natives (cdecl, one string argument) */
+static int __cdecl mis_h_bcast(void *L)
+{
+    const char *s = o_gettop(L) >= 2 ? lua_checklstr_(L, 2, NULL) : NULL;
+    if (g_mislog) logf_("mis: broadcast %s", s ? s : "?");
+    if (s && mis_guest() && strstr(s, "ission") && (strstr(s, "Accepted") || strstr(s, "Completed"))) {
+        logf_("mis:   our script, dropped");
+        if (!strcmp(s, "LibraryMission_Accepted")) mis_guest_take();
+        return 0;
+    }
+    return ((int (__cdecl *)(void *))g_mis_o[13])(L);
+}
+static int __cdecl mis_h_amap(void *L)
+{
+    const char *s = o_gettop(L) >= 1 ? lua_checklstr_(L, 1, NULL) : NULL;
+    if (g_mislog) logf_("mis: player controls -> %s", s ? s : "?");
+    return ((int (__cdecl *)(void *))g_mis_o[14])(L);
+}
+static void mis_install(void)
+{
+    static const struct { unsigned rva; int n; void *h; BYTE pro[8]; } t[] = {
+        { 0x751390, 5, (void *)mis_h_cur, { 0x51, 0x8B, 0x44, 0x24, 0x08 } }, { 0x7532A0, 5, (void *)mis_h_done, { 0x83, 0xEC, 0x5C, 0x53, 0x55 } },
+        { 0x7509F0, 5, (void *)mis_h_reward, { 0x83, 0xEC, 0x08, 0x53, 0x55 } }, { 0x750900, 5, (void *)mis_h_buddy, { 0x51, 0x8B, 0x44, 0x24, 0x08 } },
+        { 0x754170, 6, (void *)mis_h_lib, { 0x51, 0x53, 0x55, 0x56, 0x8B, 0xF1 } }, { 0x751200, 7, (void *)mis_h_set, { 0x83, 0xEC, 0x54, 0x8B, 0x44, 0x24, 0x58 } },
+        { 0x724950, 5, (void *)mis_h_obj, { 0x83, 0xEC, 0x38, 0x53, 0x55 } }, { 0x686080, 5, (void *)mis_h_push, { 0x83, 0xEC, 0x58, 0x53, 0x55 } },
+        { 0x5C48B0, 8, (void *)mis_h_ev, { 0x83, 0xEC, 0x2C, 0x53, 0x8B, 0x5C, 0x24, 0x38 } }, { 0x5C4660, 5, (void *)mis_h_spawn, { 0x83, 0xEC, 0x28, 0x53, 0x55 } },
+        { 0x66B660, 6, (void *)mis_h_dia, { 0x51, 0xA1, 0xE4, 0x9F, 0x64, 0x11 } }, { 0x5C26C0, 7, (void *)mis_h_trace, { 0x83, 0x3D, 0x34, 0xE1, 0xFE, 0x10, 0x00 } },
+        { 0x1E44E0, 7, (void *)mis_h_layer, { 0x8B, 0x44, 0x24, 0x04, 0x56, 0x8B, 0xF1 } }, { 0x55E270, 9, (void *)mis_h_bcast, { 0x8B, 0x44, 0x24, 0x04, 0x68, 0xF0, 0xDF, 0x55 } },
+        { 0x58FA50, 5, (void *)mis_h_amap, { 0x56, 0x8B, 0x74, 0x24, 0x08 } } };
+    static int done;
+    int i, ok = 0;
+    if (done) return;
+    done = 1;
+    for (i = 0; i < (int)(sizeof t / sizeof t[0]); i++) {
+        if (memcmp(g_base + t[i].rva, t[i].pro, t[i].n > 8 ? 8 : t[i].n)) { logf_("mis: unexpected bytes at %x, no hook", t[i].rva); continue; }
+        g_mis_o[i] = make_detour(g_base + t[i].rva, t[i].n, t[i].h, 1); ok++;
+    }
+    logf_("mis: %d mission hooks installed", ok);
+}
+
+/* ---- mission sync (MIS1 host -> joiner, MAK1 back). Only the host's mission scripts count: what they do to the world is
+ * recorded as a numbered list of effects, and the joiner applies the same effects without running a script (missync 0|1).
+ * Effects: registered events to entities (map markers, doors, pickups, triggers: both copies have the same entity ids),
+ * mission layers, the objective and the whole mission table. What the joiner's own scripts try to do to missions is dropped;
+ * a faction mission accepted there becomes a request. The diamonds are one wallet: the host's count rules, the joiner reports
+ * what it earned or spent as a running sum, so nothing is counted twice however often a packet is repeated. ---- */
+#define MIS_MAGIC 0x3153494Du      /* "MIS1" */
+#define MAK_MAGIC 0x314B414Du      /* "MAK1" */
+#define ME_NONE 0
+#define ME_EVENT 1                 /* x = event hash, id = entity */
+#define ME_LAYER 2                 /* x = CRC of the layer name, a = vtable slot (4 off, 5 enable, 6 disable) */
+#define ME_OBJ 3                   /* s = objective tag, a = popup */
+#define ME_STATE 4                 /* s = mission table, see mis_blob */
+typedef struct { unsigned char kind, a, old, pad; unsigned x; unsigned long long id; char s[48]; } MisEff;   /* 64 bytes */
+typedef struct { unsigned magic, epoch, first, count, total, sess; int wallet, applied; unsigned reqack, pad; MisEff e[16]; } MisPkt;
+typedef struct { unsigned magic, epoch, next, sess; int cum; unsigned req; char mission[16]; } MakPkt;
+#define MIS_LOG 2048
+static MisEff g_me[MIS_LOG];
+static DWORD g_me_t[MIS_LOG];
+static unsigned g_me_n, g_mis_epoch;
+static DWORD g_mis_epoch_t;
+static int g_missync = 1, g_mis_apply, g_mis_inobj;
+static unsigned g_mis_ack, g_mis_next, g_mis_rxep, g_mis_sess;      /* host: what the peer has; joiner: next wanted, epoch seen, our session */
+static DWORD g_mis_ack_t, g_mis_sent_t;
+static int g_mis_cum, g_mis_wlast = -1, g_mis_applied;
+static unsigned g_mis_peersess, g_mis_reqseq, g_mis_reqdone, g_mis_reqack;
+static char g_mis_req[16];
+static unsigned char g_mis_state[48];
+static int mis_guest(void)
+{ return g_missync && g_npc_role == 2 && !g_mis_apply; }
+static unsigned me_group(const MisEff *e)      /* effects of one group on one target replace each other */
+{
+    if (e->kind != ME_EVENT) return e->kind * 0x100u;
+    switch (e->x) {
+    case 0x7F9A0D10u: case 0x9AA93670u: case 0xEEC7CC3Eu: return 1;            /* marker on, off, available */
+    case 0x9051ABE1u: case 0x87A9BB9Eu: return 2;                             /* door */
+    case 0x7D93A379u: case 0x521B96F1u: return 3;                             /* pickup */
+    case 0xBF732FB9u: case 0xE669F133u: return 4;                             /* proximity trigger */
+    case 0x07E2DC2Du: case 0x9FCEB293u: return 5;                             /* trigger */
+    case 0x514E1B4Eu: case 0xD0168718u: return 6;                             /* navmesh */
+    case 0x22A358E3u: case 0x0B7ABDBDu: return 7;                             /* may be destroyed */
+    case 0x94B67237u: case 0xBB567818u: return 8;                             /* social region (ceasefire) */
+    case 0x58733E68u: case 0x25559F79u: return 9;                             /* vehicle may be destroyed */
+    case 0x38E1C407u: case 0x11B6D6B2u: return 10;                            /* vehicle may be used */
+    }
+    return 0;                                                                  /* not sent: player, buddy, sound, scenes */
+}
+static int me_same(const MisEff *a, const MisEff *b)      /* the later one of these is enough */
+{
+    return me_group(a) == me_group(b) && a->id == b->id && (a->kind != ME_LAYER || a->x == b->x);
+}
+static void mis_note(MisEff *e);
+static void mis_blob(unsigned char *b)
+{
+    BYTE *m = mis_mgr(), *e;
+    int k, o = 6;
+    unsigned i;
+    memset(b, 0, 48);
+    if (!m) return;
+    b[0] = m[0x40]; b[1] = (BYTE)*(int *)(m + 0x174); b[2] = m[0x178];
+    for (k = 0; k < 3; k++) for (i = 0; (e = mis_entry(m, k, i)) && o < 48; i++, b[3 + k]++)
+        b[o++] = (e[0x40] ? 1 : 0) | (k && e[0x4C] ? 2 : 0) | (k && e[0x4D] ? 4 : 0) | (k == 1 && e[0x4E] ? 8 : 0);
+}
+static void mis_state_check(void)
+{
+    unsigned char b[48];
+    MisEff e;
+    mis_blob(b);
+    if (!b[0] || !memcmp(b, g_mis_state, 48)) return;
+    memcpy(g_mis_state, b, 48);
+    memset(&e, 0, sizeof e); e.kind = ME_STATE; memcpy(e.s, b, 48);
+    mis_note(&e);
+}
+static void mis_note(MisEff *e)
+{
+    unsigned i, j, n;
+    if (e->kind != ME_STATE) mis_state_check();
+    if (g_me_n == MIS_LOG) {      /* full: keep the last effect of each group and target, under a new epoch */
+        for (i = n = 0; i < g_me_n; i++) {
+            for (j = i + 1; j < g_me_n; j++) if (me_same(&g_me[j], &g_me[i])) break;
+            if (j == g_me_n) { g_me[n] = g_me[i]; g_me_t[n++] = g_me_t[i]; }
+        }
+        g_me_n = n; g_mis_epoch++; g_mis_ack = 0;
+        logf_("mis: effect list packed to %u", n);
+        if (n == MIS_LOG) return;
+    }
+    g_me[g_me_n] = *e; g_me_t[g_me_n++] = GetTickCount();
+}
+static void mis_epoch_new(void)
+{
+    g_mis_epoch_t = GetTickCount(); g_mis_epoch = g_mis_epoch_t | 1; g_me_n = g_mis_ack = 0;
+    memset(g_mis_state, 0, sizeof g_mis_state);
+}
+/* vtable slots 4 (off), 5 (enable), 6 (disable) of a mission layer, patched when the first one is asked for */
+typedef void (__attribute__((thiscall)) *lay_t)(BYTE *);
+static lay_t g_lay_o[3];
+static void lay_call(BYTE *o, int k)
+{
+    static const char *nm[3] = { "off", "on", "disabled" };
+    if (g_mislog) logf_("mis: layer %08x %s%s", *(unsigned *)(o + 4), nm[k], mis_guest() && o == g_lay_last ? " (our script, dropped)" : "");
+    if (mis_guest() && o == g_lay_last) { g_lay_last = NULL; return; }
+    if (g_npc_role == 1) { MisEff e; memset(&e, 0, sizeof e); e.kind = ME_LAYER; e.a = (BYTE)(4 + k); e.x = *(unsigned *)(o + 4); e.id = e.x; mis_note(&e); }
+    g_lay_o[k](o);
+}
+static void __attribute__((thiscall)) lay_off(BYTE *o) { lay_call(o, 0); }
+static void __attribute__((thiscall)) lay_on(BYTE *o) { lay_call(o, 1); }
+static void __attribute__((thiscall)) lay_dis(BYTE *o) { lay_call(o, 2); }
+static void lay_hook(BYTE *o)
+{
+    void **vt = *(void ***)o, *h[3] = { (void *)lay_off, (void *)lay_on, (void *)lay_dis };
+    DWORD old;
+    int i;
+    if (g_lay_o[0] || IsBadReadPtr(vt, 40)) return;
+    logf_("mis: layer vtable D+%lx, slots 4-6 D+%lx D+%lx D+%lx", (unsigned long)((DWORD)vt - (DWORD)g_base), (unsigned long)((DWORD)vt[4] - (DWORD)g_base),
+          (unsigned long)((DWORD)vt[5] - (DWORD)g_base), (unsigned long)((DWORD)vt[6] - (DWORD)g_base));
+    if (!VirtualProtect(vt, 40, PAGE_READWRITE, &old)) return;
+    for (i = 0; i < 3; i++) { g_lay_o[i] = (lay_t)vt[4 + i]; vt[4 + i] = h[i]; }
+    VirtualProtect(vt, 40, old, &old);
+}
+static int *mis_wallet(void)
+{
+    void *hd = NULL;
+    BYTE *o = g_net_id ? entity_obj(g_net_id, &hd) : NULL, *c;
+    if (hd) (*(int *)((BYTE *)hd + 8))--;
+    if (!o || !*(int *)(g_base + 0x16491C8)) return NULL;
+    c = ((BYTE *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(o, g_base + 0x16491D8);
+    return c && !IsBadWritePtr(c + 0x10, 4) ? (int *)(c + 0x10) : NULL;
+}
+static void mis_apply(const MisEff *e)
+{
+    BYTE *m, *q;
+    int k, o = 6;
+    unsigned i;
+    g_mis_apply = 1;
+    if (e->kind == ME_EVENT) {
+        BYTE *dm = g_dom_mgr;
+        if (!dm) { char out[16]; lua_eval("CDominoManager_GetInstance():SendRegisteredEventToEntity('0', 'x') __out = 'ok'", out, sizeof out); dm = g_dom_mgr; }
+        if (dm) mis_h_ev(dm, (unsigned)e->id, (unsigned)(e->id >> 32), e->x); else logf_("mis: no Domino manager, event %08x lost", e->x);
+    } else if (e->kind == ME_LAYER) {
+        char out[16];
+        g_lay_mgr = NULL;
+        lua_eval("CGameMissionMgr_GetInstance():GetMission('x') __out = 'ok'", out, sizeof out);
+        q = g_lay_mgr ? *(BYTE **)(g_lay_mgr + 0x1C) : NULL;
+        if (q) {
+            BYTE *a = *(BYTE **)q;
+            unsigned n = *(unsigned *)(q + 4);
+            for (i = 0; i < n && n < 5000 && *(unsigned *)(a + 4) != e->x; i++) a += 0x28;
+            if (i < n && n < 5000) { lay_hook(a); ((lay_t)(*(void ***)a)[e->a])(a); }
+            else logf_("mis: no layer %08x here", e->x);
+        } else logf_("mis: no layer manager");
+    } else if (e->kind == ME_OBJ) {
+        GStr s;
+        memset(&s, 0, sizeof s);
+        s.al = g_base + 0xFD42D1; s.cap = 15; s.len = (unsigned)strlen(e->s); if (s.len > 15) s.len = 15;
+        memcpy(s.u.b, e->s, s.len);
+        mis_h_obj(s, e->a && !e->old);
+    } else if (e->kind == ME_STATE && (m = mis_mgr())) {
+        const BYTE *b = (const BYTE *)e->s;
+        m[0x40] = b[0];
+        for (k = 0; k < 3; k++) for (i = 0; i < b[3 + k] && o < 48; i++, o++) if ((q = mis_entry(m, k, i))) {
+            q[0x40] = b[o] & 1;
+            if (k) { q[0x4C] = b[o] >> 1 & 1; q[0x4D] = b[o] >> 2 & 1; }
+            if (k == 1) q[0x4E] = b[o] >> 3 & 1;
+        }
+        if (*(int *)(m + 0x174) != b[1] || m[0x178] != b[2]) mis_h_set(m, b[1], b[2]);
+        { char cu[96]; mis_cur(cu, sizeof cu); logf_("mis: state from the host: %s", cu); }
+    }
+    g_mis_apply = 0;
+}
+static void mis_send(DWORD now)
+{
+    MisPkt k;
+    unsigned i, j;
+    int *w = mis_wallet();
+    memset(&k, 0, sizeof k);
+    k.magic = MIS_MAGIC; k.epoch = g_mis_epoch; k.first = g_mis_ack; k.total = g_me_n; k.sess = g_mis_peersess;
+    k.wallet = w && now - g_mis_epoch_t > 5000 ? *w : -1;      /* during a load it reads 0 */
+    k.applied = g_mis_applied; k.reqack = g_mis_reqdone;
+    for (i = g_mis_ack; i < g_me_n && k.count < 16; i++) {
+        MisEff *e = &k.e[k.count++];
+        *e = g_me[i];
+        if (now - g_me_t[i] < 10000) continue;
+        e->old = 1;                  /* no popup for old news, and nothing that a later effect replaced */
+        for (j = i + 1; j < g_me_n; j++) if (me_same(&g_me[j], e)) { e->kind = ME_NONE; break; }
+    }
+    sendto(g_ns, (char *)&k, (int)(offsetof(MisPkt, e) + k.count * sizeof(MisEff)), 0, (struct sockaddr *)&g_peer, sizeof g_peer);
+    g_mis_sent_t = now;
+}
+static void mis_ack_send(DWORD now)
+{
+    MakPkt k;
+    memset(&k, 0, sizeof k);
+    k.magic = MAK_MAGIC; k.epoch = g_mis_rxep; k.next = g_mis_next; k.sess = g_mis_sess; k.cum = g_mis_cum; k.req = g_mis_reqseq;
+    memcpy(k.mission, g_mis_req, sizeof k.mission);
+    sendto(g_ns, (char *)&k, sizeof k, 0, (struct sockaddr *)&g_peer, sizeof g_peer);
+    g_mis_sent_t = now;
+}
+static void mis_rx(const MisPkt *k, int r)      /* joiner */
+{
+    unsigned i;
+    int *w;
+    if (!g_missync || g_npc_role != 2 || !player_ready(g_net_id) || k->count > 16 || r < (int)(offsetof(MisPkt, e) + k->count * sizeof(MisEff))) return;
+    if (k->epoch != g_mis_rxep) { logf_("mis: the host's mission list %08x, %u effects", k->epoch, k->total); g_mis_rxep = k->epoch; g_mis_next = 0; }
+    for (i = 0; i < k->count; i++) if (k->first + i == g_mis_next) { if (k->e[i].kind) mis_apply(&k->e[i]); g_mis_next++; }
+    if (g_mis_reqseq && k->reqack == g_mis_reqseq) g_mis_reqack = k->reqack;
+    if (k->sess == g_mis_sess && k->wallet >= 0 && (w = mis_wallet())) {
+        int t;
+        if (g_mis_wlast >= 0) g_mis_cum += *w - g_mis_wlast;
+        t = k->wallet + (g_mis_cum - k->applied); if (t < 0) t = 0;
+        if (*w != t) logf_("mis: diamonds %d -> %d (shared wallet)", *w, t);
+        *w = g_mis_wlast = t;
+    }
+    if (k->count) mis_ack_send(GetTickCount());
+}
+/* host: the guest took the folder of a mission on offer. The same calls the briefing script makes (MissionAcceptedBroadcast) */
+static void mis_take(const char *id)
+{
+    BYTE *m = mis_mgr(), *e;
+    char code[500], out[32];
+    unsigned i;
+    for (i = 0; m && (e = mis_entry(m, 1, i)) && strcmp(gs_c((GStr *)(e + 8)), id); i++) ;
+    if (!m || !e || *(int *)(m + 0x174) != 1 || e[0x40] || e[0x4D] || e[4] != m[0x40]) { logf_("mis: the other player asks for %s: refused, not on offer", id); return; }
+    logf_("mis: the other player takes %s", id);
+    snprintf(code, sizeof code, "Globals.MASTER_GameGlobals.AcceptedMissionID = '%s' GetFCXMissionManager():SetLibraryMissionState('Accepted', '%s') "
+             "CScriptCallbackSystem_GetInstance():BroadcastMessage('LibraryMission_Accepted') GetFCXMissionManager():GiveMissionReward('%s') __out = 'ok'", id, id, id);
+    lua_eval(code, out, sizeof out);
+}
+static void mak_rx(const MakPkt *k)             /* host */
+{
+    int *w;
+    char id[17];
+    if (!g_missync || g_npc_role != 1) return;
+    if (k->sess != g_mis_peersess) { logf_("mis: a new session of the guest"); g_mis_peersess = k->sess; g_mis_applied = 0; g_mis_reqdone = 0; }
+    g_mis_ack = k->epoch == g_mis_epoch && k->next <= g_me_n ? k->next : 0;
+    g_mis_ack_t = GetTickCount();
+    if (k->cum != g_mis_applied && (w = mis_wallet())) {
+        logf_("mis: the guest's diamonds %+d, wallet %d", k->cum - g_mis_applied, *w);
+        *w += k->cum - g_mis_applied; if (*w < 0) *w = 0;
+        g_mis_applied = k->cum;
+    }
+    if (k->req > g_mis_reqdone) {
+        g_mis_reqdone = k->req;
+        memcpy(id, k->mission, 16); id[16] = 0;
+        if (strspn(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == strlen(id) && id[0]) mis_take(id);
+    }
+}
+static void mis_tick(DWORD now)
+{
+    if (!g_missync || !g_ns || !player_ready(g_net_id)) return;
+    if (g_npc_role == 1) {
+        mis_state_check();
+        if (now - g_mis_ack_t < 5000 && now - g_mis_sent_t >= (g_mis_ack < g_me_n ? 150u : 500u)) mis_send(now);
+    } else if (g_npc_role == 2) {
+        if (!g_mis_sess) g_mis_sess = now | 1;
+        if (now - g_mis_sent_t >= (g_mis_reqseq != g_mis_reqack ? 200u : 500u)) mis_ack_send(now);
+    }
+}
+
+/* an effect of a script on the host */
+static void mis_capture(int kind, int a, unsigned x, unsigned long long id, const char *s)
+{
+    MisEff e;
+    if (g_npc_role != 1) return;
+    memset(&e, 0, sizeof e);
+    e.kind = (BYTE)kind; e.a = (BYTE)a; e.x = x; e.id = id;
+    if (s) strncpy(e.s, s, sizeof e.s - 1);
+    if (!me_group(&e)) return;
+    mis_note(&e);
+}
+/* joiner: our briefing script says the player took the folder */
+static void mis_guest_take(void)
+{
+    char out[32];
+    lua_eval("__out = tostring(Globals.MASTER_GameGlobals.AcceptedMissionID)", out, sizeof out);
+    memset(g_mis_req, 0, sizeof g_mis_req); strncpy(g_mis_req, out, sizeof g_mis_req - 1);
+    g_mis_reqseq++;
+    logf_("mis: we took %s, asking the host (request %u)", g_mis_req, g_mis_reqseq);
+}
+
 /* ---- doors (DOR1). The door graph's "Use Door" event (CGOStateEventFCXPawn req 6, Begin of Opening Door) runs
  * FUN_10727650(pawn comp) (stdcall): door id from the pawn's blackboard 0x3C06F343, its CDoor component (key
  * 11649A18), then FUN_106c4040(door comp, pawn handle): anim var 0x5B = door action (CDoor +0x4C), the door's
@@ -7944,6 +8418,8 @@ static void net_tick(void)
         if (r >= (int)offsetof(VehPkt, e) && rb.magic == VEH_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) veh_rx((const VehPkt *)&rb, r); continue; }
         if (r == (int)sizeof(NpcSigPkt) && rb.magic == NSG_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) nsg_rx((const NpcSigPkt *)&rb); continue; }
         if (r == (int)sizeof(NpcReactPkt) && rb.magic == NRE_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) nre_rx((const NpcReactPkt *)&rb); continue; }
+        if (r >= (int)offsetof(MisPkt, e) && rb.magic == MIS_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) mis_rx((const MisPkt *)&rb, r); continue; }
+        if (r == (int)sizeof(MakPkt) && rb.magic == MAK_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) mak_rx((const MakPkt *)&rb); continue; }
         if (r == (int)sizeof(DoorPkt) && rb.magic == DOR_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) door_rx((const DoorPkt *)&rb); continue; }
         if (r == (int)sizeof(SigPkt) && rb.magic == SIG_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) sig_rx((const SigPkt *)&rb); continue; }
         if (r >= 12 && rb.magic == NPC_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) npc_rx(&rb, r); continue; }
@@ -8068,6 +8544,7 @@ static void net_tick(void)
     PT(10, veh_tick(now));
     PT(11, sig_tick(now));
     PT(12, door_tick(now));
+    mis_tick(now);
     ac_tick(now);
     br_tick(now);
     /* send at 20 Hz */
@@ -8376,6 +8853,7 @@ static void menu_install(void)
     logf_("menu: Singleplayer / Cooperative rows hooked into Story Mode (bridge files in %s)", g_mm_dir);
 }
 
+static void mis_install(void);
 static void install_lua(HMODULE m)
 {
     char *s;
@@ -8391,6 +8869,7 @@ static void install_lua(HMODULE m)
     strcpy(strrchr(g_natpath, '\\') + 1, "coop_native.txt");
     o_gettop = (void *)make_detour(g_base + RVA_GETTOP, 7, h_gettop, 1);
     make_detour(g_base + RVA_ALERT, 6, h_alert, 0);
+    mis_install();
     logf_("lua hooks installed (gettop, _ALERT); command file %s", g_cmdpath);
     menu_install();
 }

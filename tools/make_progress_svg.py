@@ -4,7 +4,7 @@
 import os
 
 TITLE = 'Far Cry 2 Campaign Coop'
-DATE = '17 November 2026'
+DATE = '2 January 2027'
 # (area, percent, weight in the overall figure): the campaign itself (missions, world) weighs more
 AREAS = [
     ('Joining and menu', 85, 1),
@@ -14,13 +14,13 @@ AREAS = [
     ('NPCs on the joiner', 55, 2),
     ('Enemies attack the joiner', 50, 2),
     ('World state', 10, 2),
-    ('Missions and story', 0, 3),
+    ('Missions and story', 15, 3),
 ]
 STATS = [
-    ('54 h', 'AI-assisted development'),
-    ('686', 'game test runs (69 h)'),
-    ('98', 'commits'),
-    ('19', 'days of work sessions'),
+    ('64 h', 'AI-assisted development'),
+    ('888', 'game test runs (92 h)'),
+    ('115', 'commits'),
+    ('23', 'days of work sessions'),
 ]
 
 W, PAD = 840, 32

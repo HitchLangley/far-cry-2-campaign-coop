@@ -10,11 +10,11 @@ Maintained by [HitchLangley](https://github.com/HitchLangley). Started from
 [MortyRei/fc2-coop-probe](https://github.com/MortyRei/fc2-coop-probe) (initial import, MIT);
 everything after that is developed here, on the `main` branch.
 
-<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 41% overall; joining 85%, partner avatar 75%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 0%. 54 h of AI-assisted development, 686 game test runs, 98 commits."></p>
+<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 44% overall; joining 85%, partner avatar 75%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 64 h of AI-assisted development, 888 game test runs, 115 commits."></p>
 
 The percentages are the maintainer's estimates (missions and world state weigh more in the overall figure); redraw with `python tools/make_progress_svg.py`.
 
-## Status (November 2026)
+## Status (January 2027)
 
 Tested with two copies of the game on one PC; items marked "two PCs" were also run between two PCs
 over Steam. The newest work (enemies, NPC fights) has not been run on two PCs yet.
@@ -28,7 +28,8 @@ over Steam. The newest work (enemies, NPC fights) has not been run on two PCs ye
 | Time of day | Synced from the host |
 | NPCs | The host runs all NPCs; the joiner shows them as puppets: movement, idle actions (sitting, smoking), mounted guns. Fights are rough (see issues) |
 | Enemies attacking the joiner | Experiment, off by default (`avai 1` on the host, needs a patched entity library): host NPCs shoot the joiner and the hits take the joiner's health, at outposts and in towns (the town alarm is shared: whoever breaks the ceasefire, both players are hunted, and NPCs nearer the joiner fight the joiner) |
-| Not synced yet | Missions and story, pickups and other world state, death and revive, alarms at outposts (town alarms are synced) |
+| Missions | First steps, one faction mission tested on one PC (accepted and completed by script commands, not played through): the host runs the mission; the joiner gets the same mission, objective, popups, map markers and mission layers, can ask the host to take a mission on offer, and both share one diamond wallet |
+| Not synced yet | Story missions asked for by the joiner, reputation, scripted scenes, pickups and other world state, death and revive, alarms at outposts (town alarms are synced) |
 
 Known problems are tracked in [Issues](https://github.com/HitchLangley/far-cry-2-campaign-coop/issues).
 
@@ -77,6 +78,14 @@ between two PCs on different networks over Steam.
   NPCs nearer the joiner than the host take the joiner as their target, whichever player broke the ceasefire (the
   engine lets town NPCs fight only "the player"; for the NPCs nearer the joiner, the host treats the joiner's avatar
   as the player while they think). Bumping into each other does no damage. One PC.
+
+### Missions
+- **Mission state from the host**: what the host's mission scripts change (mission, objective, map markers, mission layers,
+  doors, triggers) is recorded as a numbered list and repeated on the joiner, whose own scripts give no results, so a
+  reward is paid once. A joiner who comes later or restarts gets the whole list. One PC, one faction mission.
+- **The joiner takes a faction mission**: the host accepts it for both. One PC.
+- **Shared diamonds**: one wallet, either player can add or spend. One PC.
+- **Loading a save with the map used by both players no longer hangs the host.** One PC.
 
 ### Tools for development
 - A Lua channel and about a hundred native commands inside the running game ([commands](docs/COMMANDS.md)).
