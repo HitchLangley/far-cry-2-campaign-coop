@@ -396,7 +396,10 @@ static unsigned g_sig_deny[32], g_sig_allow[32] = {
 };
 static int g_sig_ndeny, g_sig_nallow = 12;
 static void door_target_send(void);
-static unsigned g_mal_cut = 3000;   /* malcut <ms> <force>: where the avatar's healing clip ends */
+/* malcut <end ms, 0 = whole clip> <force> <from s> <pills>: the avatar's healing, see mal_avatar_tick */
+static unsigned g_mal_cut = 5400;
+static float g_mal_seek = 0.9f;
+static int g_mal_pills = 2;
 static int g_mal_force = 1;
 static int sig_listed(const unsigned *l, int n, unsigned h);
 static int patch_iat(HMODULE m)
@@ -1192,6 +1195,8 @@ static int veh_seat_of(BYTE *im, unsigned long long pawn_id)
 
 #define NANM_VARS 0x70
 static unsigned *npc_animvars(BYTE *obj);
+static int ms_id_of(const char *name);
+static void avatar_ms(const char *name, int layer, int force, float from);
 static void native_cmd(const char *ln)
 {
     unsigned long long id, k0x;
@@ -1955,8 +1960,12 @@ static void native_cmd(const char *ln)
         int *nl = al ? &g_sig_nallow : &g_sig_ndeny;
         if (!sig_listed(l, *nl, (unsigned)a) && *nl < 32) l[(*nl)++] = (unsigned)a;
         logf_("%s %08lx (%d listed)", al ? "sigallow" : "sigdeny", a, *nl);
-    } else if (sscanf(ln, "malcut %u %d", &g_mal_cut, &g_mal_force) >= 1) {
-        logf_("malcut %u ms, force %d", g_mal_cut, g_mal_force);
+    } else if (!strncmp(ln, "avms ", 5)) {
+        /* avms <clip name> <layer> <force> <from s>: play a move state on the avatar (research) */
+        char nm[96]; int ly = 0, fo = 1; float fr = 0.0f;
+        if (sscanf(ln + 5, "%95s %d %d %f", nm, &ly, &fo, &fr) >= 1) avatar_ms(nm, ly, fo, fr);
+    } else if (sscanf(ln, "malcut %u %d %f %d", &g_mal_cut, &g_mal_force, &g_mal_seek, &g_mal_pills) >= 1) {
+        logf_("malcut: end %u ms, force %d, from %.2f s, pills %d", g_mal_cut, g_mal_force, g_mal_seek, g_mal_pills);
     } else if (sscanf(ln, "drvdump %llu", &id) == 1) {
         /* drvdump <id>: the signals the current state (+0x18) of each of the pawn's state machines takes (FUN_102ce5c0: state +0xC/+0x10,
          * 0x24 bytes each, signal at +0x10, state time +0x2C), the queue (+0x1C/+0x20) and the pawn's flags */
@@ -2874,7 +2883,7 @@ static void np_tick(DWORD now)
             for (k = 0; k < 3; k++) { *(int *)(m + 0x78 + 0x14 * k) = g_rx_ext.vel[k]; m[0x74 + 0x14 * k] = 1; }
         for (k = 0; k < 4; k++) { *(int *)(m + aimf[k] + 8) = g_rx_ext.aim[k]; m[aimf[k] + 4] = 1; }
         m[0x104] = g_rx_ext.s104; m[0x100] = 1;
-        m[0x11C] = g_rx_ext.s11c; m[0x118] = 1;
+        m[0x11C] = g_rx_ext.s11c; m[0x118] = 1;      /* 1 = crouched */
         m[0x110] = g_rx_ext.s110; m[0x10C] = 1;
         {
             /* fire block, as the NetPlayer writer fills it from CWeaponEventFireBullet: part +0x1A0 (-1), point
@@ -6706,15 +6715,20 @@ static void sig_push(unsigned h, DWORD now)
     sig_send(); g_sig_sent_t = now;
 }
 /* ---- malaria attack on the avatar. The third-person clips are longer than the player's (15.5 s each against 8.2 s down
- * and 5.3 s healing) and go on into other poses: after 6.8 s the falling clip leaves all fours, after 3 s the healing
- * one (it gets up, throws the bottle away) falls down again. So those two states are ended there. The state between
- * them (all fours, looped) is the only one that takes the pill: a pill that comes earlier waits for it. ---- */
+ * and 5.3 s healing), so falling ends at 6.8 s, on all fours. The state after it (all fours, looped) is the only one that
+ * takes the pill: a pill that comes earlier waits for it. Both healing clips (ground 4fa, standing arms 4f9) have four
+ * variants chosen by animation variable 0x4E == 3, 2, 1 or anything else. It is 0 on the avatar, 4 on a player: the "else"
+ * ground clip is 15.5 s of an empty bottle (stands, falls, shakes it, falls over). 1 (6.47 s), 2 and 3 (6.3 s) take the pill:
+ * all fours, one knee, hand to the mouth, up. Started at 0.9 s it ends with the player's. ---- */
 #define SIG_MAL_PILL 0x7C95F3D8u
+#define SIG_MAL_ATTACK 0x34860AD4u
 #define SIG_MAL_OVER 0x3774F289u      /* ours, not the game's: the peer is out of its attack, with a pill or without */
 #define ANIM_MAL_IN 0x8F16201Cu       /* CGOStateAnim animStateID (+0x68) = CRC32 of pawn_generic_malaria_attack_in (lower case) */
 #define ANIM_MAL_LOOP 0x74FDE87Du     /* .._attack */
 #define ANIM_MAL_HEAL 0x8D073684u     /* .._healground */
+#define ANIM_MAL_STAND 0x1FFCC849u    /* .._heal: the pill taken standing, arms only (layer 1, +0x6C) */
 static DWORD g_mal_pill_t;            /* the peer took a pill, the avatar not yet */
+static DWORD g_mal_take_t;            /* the avatar was told to take a pill */
 static int g_mal_over, g_mal_body = -1;
 static BYTE *pawn_state_by_id(unsigned long long id)
 {
@@ -6737,26 +6751,67 @@ static void state_finish(BYTE *st)
     if (IsBadWritePtr(st, 0x94)) return;
     *(float *)(st + 0x58) = 0.001f; st[0x61] = 0;
 }
-/* xIdle asks for the normal body move state (layer 0) itself, but blends into it so slowly that the old clip goes on for
- * seconds: the avatar fell to its knees again with its weapon up. Asked for once more with the force flag */
-static void mal_body_back(BYTE *obj)
+/* body move state (layer 0) at once, from the given second of its clip. Without the force flag the old clip runs to its end
+ * first: xIdle asks for the normal one that way, and the avatar fell to its knees again with its weapon up */
+static void mal_body_back(BYTE *obj, int ms, float from)
 {
     const unsigned *v = npc_animvars(obj);
     int cur = v ? *(const int *)((const BYTE *)v - 0x10 + 0x220) : -1;
     BYTE *ac = ((BYTE *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDF190));
-    if (g_siglog) logf_("mal: avatar body %x, before the attack %x", cur, g_mal_body);
-    if (ac && g_mal_body >= 0 && g_mal_force) ((void (__attribute__((thiscall)) *)(void *, int, int, int, float))(g_base + 0x51F500))(ac, g_mal_body, 0, 1, 0.0f);
+    if (g_siglog) logf_("mal: avatar body %x -> %x from %.2f s", cur, ms < 0 ? cur : ms, from);
+    if (ms < 0) ms = cur;
+    if (ac && ms >= 0 && g_mal_force) ((void (__attribute__((thiscall)) *)(void *, int, int, int, float))(g_base + 0x51F500))(ac, ms, 0, 1, from);
+}
+/* move state id by name (FUN_1051f4c0): the manager [[Dunia+16055F4]+0xE3E0] is keyed by the CRC32 of the lower-case name; -1 = unknown */
+static int ms_id_of(const char *name)
+{
+    unsigned c = 0xFFFFFFFFu; int k;
+    for (; *name; name++) for (c ^= (BYTE)tolower((BYTE)*name), k = 0; k < 8; k++) c = c & 1 ? c >> 1 ^ 0xEDB88320u : c >> 1;
+    c = ~c;
+    return ((int (*)(unsigned *))(g_base + 0x51F4C0))(&c);
+}
+static void avatar_ms(const char *name, int layer, int force, float from)
+{
+    void *hd = NULL;
+    BYTE *obj = g_av_id ? entity_obj(g_av_id, &hd) : NULL, *ac;
+    int id = ms_id_of(name);
+    if (hd) (*(int *)((BYTE *)hd + 8))--;
+    ac = obj ? ((BYTE *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDF190)) : NULL;
+    logf_("avms %s -> %x layer %d force %d from %.2f%s", name, id, layer, force, from, ac ? "" : " (no avatar)");
+    if (ac && id >= 0) ((void (__attribute__((thiscall)) *)(void *, int, int, int, float))(g_base + 0x51F500))(ac, id, layer, force, from);
 }
 static void mal_avatar_tick(DWORD now)
 {
     static BYTE *ls;
     static unsigned la;
-    static DWORD lt, back_t;
+    static DWORD lt, back_t, hold_t;
+    static int shown;
     BYTE *st = g_av_id ? pawn_state_by_id(g_av_id) : NULL, *pw;
     unsigned a = mal_anim(st);
+    {
+        void *hd = NULL;
+        BYTE *obj = g_av_id ? entity_obj(g_av_id, &hd) : NULL;
+        unsigned *v = obj ? npc_animvars(obj) : NULL;
+        if (hd) (*(int *)((BYTE *)hd + 8))--;
+        /* only for the pill itself: the falling clip reads the same variable, and its "else" variant is gone once our own
+         * player has had an attack (the avatar then stood through the peer's) */
+        if (v) v[0x4E] = a == ANIM_MAL_HEAL || (g_mal_take_t && (int)(now - g_mal_take_t) < 7000) ? (unsigned)g_mal_pills : 0;
+        if ((a == ANIM_MAL_IN && now - lt < 1000) || (g_mal_take_t && (int)(now - g_mal_take_t) >= 7000)) g_mal_take_t = 0;
+    }
     if (st != ls || a != la) {
         if (g_siglog && (a || la)) logf_("mal: avatar %08x -> %08x after %lu ms", la, a, (unsigned long)(now - lt));
         if (la && !a && st) back_t = now | 1;
+        /* the body clip again, with the force flag and our start time. Falling lasts at least 7 s whatever clip it got its
+         * length from (5.3 s seen), the cut at 6.8 s below ends it */
+        if (a == ANIM_MAL_LOOP) hold_t = now - 5000;
+        else if (a) {
+            void *hd = NULL;
+            BYTE *obj = entity_obj(g_av_id, &hd);
+            if (hd) (*(int *)((BYTE *)hd + 8))--;
+            if (obj) mal_body_back(obj, -1, a == ANIM_MAL_HEAL ? g_mal_seek : 0.0f);
+            if (a == ANIM_MAL_IN && !IsBadWritePtr(st, 0x94) && *(float *)(st + 0x58) < 7.0f) *(float *)(st + 0x58) = 7.0f;
+        }
+        shown = 0;
         ls = st; la = a; lt = now;
     }
     if (st && !a) {
@@ -6764,13 +6819,45 @@ static void mal_avatar_tick(DWORD now)
         BYTE *obj = entity_obj(g_av_id, &hd);
         if (hd) (*(int *)((BYTE *)hd + 8))--;
         if (obj && !back_t) { const unsigned *v = npc_animvars(obj); int c = v ? *(const int *)((const BYTE *)v - 0x10 + 0x220) : -1; if (c >= 0) g_mal_body = c; }
-        else if (obj && (int)(now - back_t) > 50) { mal_body_back(obj); back_t = 0; }
+        else if (obj && (int)(now - back_t) > 50) { mal_body_back(obj, g_mal_body, 0.0f); back_t = 0; }
+    }
+    {
+        /* the pill taken standing: none of that clip's variants plays any more once our own player has had an attack. Its state
+         * then has no length and never ends (empty hands for good), so it is ended here and the pill is taken on one knee: an
+         * attack with the pill already waiting */
+        static BYTE *ns;
+        static DWORD nt, kneel_t;
+        int none = st && !a && !IsBadReadPtr(st, 0x94) && *(unsigned *)st == (unsigned)(g_base + 0xF482C0)
+                   && *(unsigned *)(st + 0x6C) == ANIM_MAL_STAND && *(float *)(st + 0x58) <= 0.0f;
+        if (!none) ns = NULL;
+        else if (ns != st) { ns = st; nt = now; }
+        else if (now - nt > 150) { state_finish(st); ns = NULL; kneel_t = now | 1; logf_("mal: no clip for the standing pill, the avatar kneels"); }
+        if (kneel_t && a) kneel_t = 0;
+        else if (kneel_t && (int)(now - kneel_t) > 1500) kneel_t = 0;
+        else if (kneel_t && !none && state_takes(st, SIG_MAL_ATTACK) && (pw = pawn_comp_of(g_av_id))) { kneel_t = 0; g_mal_pill_t = now | 1; pawn_state_event(pw, SIG_MAL_ATTACK); }
     }
     if (g_mal_pill_t && (int)(now - g_mal_pill_t) > 5000) g_mal_pill_t = 0;
     if (!a) { g_mal_over = 0; return; }
+    if (a == ANIM_MAL_LOOP && now - hold_t > 1700) {
+        /* on all fours until the pill: this part of the falling clip over and over. The loop's own clip (4f6) is gone as well
+         * once our player has had an attack, and the avatar got up on its knee too early */
+        void *hd = NULL;
+        BYTE *obj = entity_obj(g_av_id, &hd);
+        hold_t = now;
+        if (hd) (*(int *)((BYTE *)hd + 8))--;
+        if (obj) mal_body_back(obj, ms_id_of("pawn_generic_malaria_attack_in"), 5.0f);
+    }
     if (a == ANIM_MAL_IN) { if (now - lt > 6800 || g_mal_pill_t || g_mal_over) state_finish(st); }
-    else if (a == ANIM_MAL_HEAL) { g_mal_pill_t = 0; if (now - lt > g_mal_cut || g_mal_over) state_finish(st); }
-    else if ((g_mal_pill_t || g_mal_over) && state_takes(st, SIG_MAL_PILL) && (pw = pawn_comp_of(g_av_id))) pawn_state_event(pw, SIG_MAL_PILL);
+    else if (a == ANIM_MAL_HEAL) {
+        g_mal_pill_t = 0;
+        if (!shown && now - lt > 300) { shown = 1; logf_("mal: avatar healing lasts %.2f s", *(float *)(st + 0x58)); }
+        /* late (it waited for the pill, or the signal was lost): cut short only when the peer already walks */
+        if ((g_mal_cut && now - lt > g_mal_cut) || (g_mal_over && g_av_vel[0] * g_av_vel[0] + g_av_vel[1] * g_av_vel[1] > 1.0f)) state_finish(st);
+    }
+    else if ((g_mal_pill_t || g_mal_over) && state_takes(st, SIG_MAL_PILL) && (pw = pawn_comp_of(g_av_id))) {
+        if (!g_mal_take_t) g_mal_take_t = now | 1;      /* the variable first, the clip is chosen on the next frame */
+        else pawn_state_event(pw, SIG_MAL_PILL);
+    }
 }
 /* our own player left its attack: tell the peer, a death or a reload sends no signal of its own */
 static void mal_player_tick(DWORD now)
@@ -6797,6 +6884,7 @@ static void sig_rx(const SigPkt *k)
         else if (k->hash[i] == 0x4B4399E4u || k->hash[i] == 0x78D1783Du) g_sig_rl_t = 0;
         if (k->hash[i] == SIG_MAL_OVER) { g_mal_over = 1; continue; }
         if (k->hash[i] == SIG_MAL_PILL && mal_anim(pw ? pawn_state_by_id(g_av_id) : NULL)) { g_mal_pill_t = GetTickCount() | 1; continue; }
+        if (k->hash[i] == SIG_MAL_PILL) g_mal_take_t = GetTickCount() | 1;      /* standing: put the weapon away first, then the pill */
         g_sig_inrx = 1;
         if (pw) pawn_state_event(pw, k->hash[i]);
         g_sig_inrx = 0;
