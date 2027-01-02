@@ -10,7 +10,7 @@ Maintained by [HitchLangley](https://github.com/HitchLangley). Started from
 [MortyRei/fc2-coop-probe](https://github.com/MortyRei/fc2-coop-probe) (initial import, MIT);
 everything after that is developed here, on the `main` branch.
 
-<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 45% overall; joining 85%, partner avatar 85%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 67 h of AI-assisted development, 986 game test runs, 122 commits."></p>
+<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 45% overall; joining 85%, partner avatar 85%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 68 h of AI-assisted development, 1018 game test runs, 123 commits."></p>
 
 The percentages are the maintainer's estimates (missions and world state weigh more in the overall figure); redraw with `python tools/make_progress_svg.py`.
 
@@ -80,12 +80,13 @@ between two PCs on different networks over Steam.
 - **Downed and revive** (`downed 0` turns it off): at zero health a player falls onto their back, weapon away, and
   sees the sky; the other screen shows them lying like a wounded buddy, and a timer runs. The partner, within 3 m, either
   presses E to heal - the game's own scene, the wounded man in your arms and the syringe, about 18 s and one syringe,
-  12 s without one; the player gets up with 40% health - or presses G to carry them: walking without a weapon, the
-  partner hanging at your left shoulder, G again to put them down. The timer waits meanwhile. With a partner connected the last health bar
+  12 s without one; the wounded player sees the partner bend over and work on them, then gets up with 40% health - or
+  presses G to carry them over the shoulder: slowly, without a weapon; the carried player watches from behind the
+  partner's back. G again puts them down. The timer waits meanwhile. With a partner connected the last health bar
   bleeds out over 15 s and can still be healed. See the table above for what happens when nobody comes or both are down.
   One PC.
 
-  <img src="docs/downed.jpg" width="640" alt="Healing with the syringe, the same moment seen by the wounded player, carrying the partner">
+  <img src="docs/downed.jpg" width="640" alt="Carrying the partner over the shoulder, the same walk seen by the carried player, the healer seen by the wounded player, back on their feet">
 
 ### The world and NPCs
 - **Time of day** follows the host.

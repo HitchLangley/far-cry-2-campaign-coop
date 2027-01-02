@@ -55,13 +55,13 @@
 <rect class="part" x="436" y="317" width="55" height="8" rx="4"/>
 <line class="rule" x1="32" y1="360" x2="808" y2="360"/>
 <rect class="tile" x="32" y="380" width="182" height="70" rx="10"/>
-<text class="stat" x="46" y="414">67 h</text>
+<text class="stat" x="46" y="414">68 h</text>
 <text class="muted small" x="46" y="435">AI-assisted development</text>
 <rect class="tile" x="230" y="380" width="182" height="70" rx="10"/>
-<text class="stat" x="244" y="414">986</text>
-<text class="muted small" x="244" y="435">game test runs (96 h)</text>
+<text class="stat" x="244" y="414">1018</text>
+<text class="muted small" x="244" y="435">game test runs (98 h)</text>
 <rect class="tile" x="428" y="380" width="182" height="70" rx="10"/>
-<text class="stat" x="442" y="414">122</text>
+<text class="stat" x="442" y="414">123</text>
 <text class="muted small" x="442" y="435">commits</text>
 <rect class="tile" x="626" y="380" width="182" height="70" rx="10"/>
 <text class="stat" x="640" y="414">23</text>

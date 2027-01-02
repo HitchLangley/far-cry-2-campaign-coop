@@ -40,6 +40,7 @@ host's `coop_auto.txt` (`worldsync join;...` for the joiner); `start-coop` adds 
 | `avpair 0\|1\|2\|3` | test: make the avatar and our player scene partners (1 collision off, 2 pawn keys, 3 both) |
 | `mshold <me\|avatar> <movement\|0>` | test: keep a body clip |
 | `dntie <right> <ahead> <up>`, `dnvdock <right> <ahead> <up> <turn>` | where the carried partner hangs; where the healer kneels beside the wounded player |
+| `dncarry <m/s> [right ahead up]`, `dnties <0\|1\|2>` | walking speed with a man on the shoulder and where the carried one watches from; test: tie the avatar like a carried man / the healer |
 | `pairst` | log both bodies: clip, position, axes, and our camera |
 | `vmouse <dx> <dy>` | test: one mouse move inside the game, same rules as `vkey` |
 | `hitsync 0\|1` | hit sync between players and NPCs (default 1) |

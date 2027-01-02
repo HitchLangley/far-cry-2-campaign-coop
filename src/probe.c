@@ -1224,7 +1224,9 @@ static void pair_link(int on);
 static void ms_hold(int who, const char *name);
 static int ms_pair(int lead, const char *name, int disp);
 static void dn_tie(int on);
-static float g_dn_tiep[3], g_dn_vdock[4];
+static int dn_busy(DWORD now);
+static int g_dn_vmode;
+static float g_dn_tiep[3], g_dn_vdock[4], g_dn_cpos[3], g_dn_cspeed;
 static int g_dn_carry;
 static int ent_ms_now(BYTE *obj);
 static void native_cmd(const char *ln)
@@ -2022,8 +2024,13 @@ static void native_cmd(const char *ln)
         logf_("keeppkg: %d", g_keeppkg);
     } else if (sscanf(ln, "avdock %d %f %f %f %f", &g_av_dock, &g_av_dockp[0], &g_av_dockp[1], &g_av_dockp[2], &g_av_dockp[3]) >= 1) {
         logf_("avdock %d: forward %.2f left %.2f up %.2f turn %.0f", g_av_dock, g_av_dockp[0], g_av_dockp[1], g_av_dockp[2], g_av_dockp[3]);
-    } else if (!strncmp(ln, "mstree ", 7)) {
-        char nm[80] = ""; sscanf(ln + 7, "%79s", nm); ms_tree(nm);
+    } else if (sscanf(ln, "dncarry %f %f %f %f", &fx, &g_dn_cpos[0], &g_dn_cpos[1], &g_dn_cpos[2]) >= 1) {
+        /* dncarry <m/s> [right ahead up]: walking speed with a man on the shoulder; where the carried one sees it from */
+        g_dn_cspeed = fx; logf_("dncarry %.2f m/s, view %.2f %.2f %.2f", g_dn_cspeed, g_dn_cpos[0], g_dn_cpos[1], g_dn_cpos[2]);
+    } else if (!strncmp(ln, "dnties ", 7)) {
+        /* dnties <0|1|2>: tie the avatar to our player like a carried man / the healer, 0 frees it (test) */
+        dn_tie(atoi(ln + 7)); if (!atoi(ln + 7)) g_av_dock = 0;
+        logf_("dnties %d", atoi(ln + 7));
     } else if (!strncmp(ln, "entms ", 6)) {
         /* entms <avatar|me> <movement name> <layer> <force> <from s>: load a movement on a pawn and play it (research) */
         char who[8], nm[96]; int ly = 0, fo = 1; float fr = 0.0f;
@@ -2956,6 +2963,10 @@ static void np_tick(DWORD now)
                 g_av_vel[k] += (v - g_av_vel[k]) * 0.5f;
             }
         } else g_av_vel[0] = g_av_vel[1] = g_av_vel[2] = 0;
+        if (g_dn_vmode == 2) {          /* carrying us he is held back by hand, his body still reports its full speed */
+            float l = sqrtf(g_av_vel[0] * g_av_vel[0] + g_av_vel[1] * g_av_vel[1]);
+            if (l > g_dn_cspeed && g_dn_cspeed > 0) { g_av_vel[0] *= g_dn_cspeed / l; g_av_vel[1] *= g_dn_cspeed / l; }
+        }
         memcpy(g_av_lastpos, p, sizeof p); g_av_lastseq = g_remote.seq; g_av_lastt = now;
     } else if (now - g_av_lastt > 300)
         for (k = 0; k < 3; k++) g_av_vel[k] *= 0.8f;
@@ -6179,7 +6190,7 @@ static void av_tick(DWORD now)
         np_tick(now);
         ply_tick();
         /* the peer changed the weapon in its hands: give the avatar the same one (a failed try is retried after 2 s) */
-        if (strcmp(g_rx_weap, g_av_weap) && now - g_av_weap_try > 2000) {
+        if (strcmp(g_rx_weap, g_av_weap) && now - g_av_weap_try > 2000 && (!g_rx_weap[0] || !dn_busy(now))) {
             g_av_weap_try = now;
             if (g_av_mapcomp) av_compass(0);   /* the map goes away: remove its GPS */
             /* empty hands, or a stationary gun (weapons.MountedWeapons.*, given as a hand weapon it hung at the avatar's
@@ -7394,17 +7405,18 @@ static int pkg_fill(BYTE *pk, unsigned pkg, void *mgr)
  * state without its clip has no length and never ends: that froze the avatar at the syringe.
  * We hold a reference and a load count of our own. FUN_100788e0(manager, &handle, &id) finds or creates one (+1 reference) */
 static const struct { unsigned id; const char *name; } g_keep_pkg[] = { { 0xB2021990u, "malaria" }, { 0x451F1B25u, "multiplayer" }, { 0x55C9CA5Bu, "buddydown" } };
+#define KEEP_PKGS ((int)(sizeof g_keep_pkg / sizeof *g_keep_pkg))
 static int g_keeppkg = 7;             /* keeppkg <bits>: which of them (before the avatar appears) */
 static void keep_packages(DWORD now)
 {
-    static BYTE *pk[3];
-    static int done[3];
+    static BYTE *pk[KEEP_PKGS];
+    static int done[KEEP_PKGS];
     static DWORD lt;
     void *mgr = *(void **)(g_base + 0x1606294);
     int i;
     if (!mgr || now - lt < 500) return;
     lt = now;
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < KEEP_PKGS; i++) {
         unsigned id = g_keep_pkg[i].id;
         void *h[2] = { NULL, NULL };
         if (!(g_keeppkg >> i & 1)) continue;
@@ -9059,9 +9071,10 @@ static void dn_get_up(DWORD now, float part)
 #define DN_K_LIFT "pawn_hmrhealth_lyingtocarry"
 #define DN_K_IDLE "pawn_hmrhealth_carryidle"
 #define DN_K_WALK "pawn_hmrhealth_carrywalk"
-#define DN_KNEEL "pawn_hmrhealth_kneeidle"
+#define DN_K_DROP "pawn_hmrhealth_carrydrop"
+#define DN_INJ "pawn_hmrhealth_healinjured"
 static const char *const g_dn_clips[] = { "pawn_player_rescue_fall", "pawn_hmrhealth_standtoknee", "pawn_hmrhealth_kneeexpire", "pawn_buddydown_buddyneutral", "pawn_buddydown_buddycall",
-    DN_C_ENTRY, DN_C_IDLE, DN_C_HEAL, "pawn_buddydown_cradleexit", DN_K_LIFT, DN_K_IDLE, DN_K_WALK, DN_KNEEL };
+    DN_C_ENTRY, DN_C_IDLE, DN_C_HEAL, "pawn_buddydown_cradleexit", DN_K_LIFT, DN_K_IDLE, DN_K_WALK, DN_K_DROP, DN_INJ };
 /* the avatar of a downed player: falls to its knees, onto its back, then lies propped up and calls now and then. The avatar's own
  * state machine asks for its standing clip again at times, so ours is asked for whenever another one shows */
 static void dn_avatar(DWORD now)
@@ -9103,8 +9116,8 @@ static void dn_signal(unsigned crc)
     if (tags) ((ev_t)(g_base + 0x29DA10))(tags, crc);
     logf_("downed: signal %08x%s", crc, tags ? "" : " (no pawn)");
 }
-static float g_dn_tiep[3] = { -0.45f, 0.65f, 0.2f };      /* the carried man: right, ahead, up of us */
-static float g_dn_vdock[4] = { -0.8f, 0.0f, 0.0f, 270.0f };  /* the healer seen by the wounded man: right, ahead, up, turn */
+static float g_dn_tiep[3] = { -0.38f, 0.0f, -0.1f };    /* the man on our shoulder, off the place in the clip: right, ahead, up */
+static float g_dn_vdock[4] = { -0.7f, 0.4f, 0.0f, 270.0f };  /* the healer seen by the wounded man: right, ahead, up, turn */
 /* the avatar tied to our player: 1 at our left shoulder (carried), 2 kneeling at our left (he heals us); 0 = free again */
 static void dn_tie(int on)
 {
@@ -9129,11 +9142,14 @@ static void dn_tie(int on)
     /* the network position, still written every frame, agrees with the tie */
     g_av_dockp[0] = p[1]; g_av_dockp[1] = -p[0]; g_av_dockp[2] = p[2]; g_av_dockp[3] = 0; g_av_dock = 1;
 }
+/* 1 lifting, 2 standing, 3 walking, 4 putting down */
+static const char *const g_dn_cclip[5] = { "", DN_K_LIFT, DN_K_IDLE, DN_K_WALK, DN_K_DROP };
+static float g_dn_cspeed = 1.5f;     /* m/s with a man on the shoulder, 0 = no limit */
+static float g_dn_cpos[3] = { -0.1f, -0.95f, 0.1f };      /* the carried man sees it from here: right, ahead, up of the carrier */
 /* the next clip of the carried man; our own body goes on walking */
 static void dn_carry_clip(BYTE *me, int step)
 {
-    static const char *const c[4] = { "", DN_K_LIFT, DN_K_IDLE, DN_K_WALK, DN_KNEEL };
-    ms_pair(0, c[step], 1);
+    ms_pair(1, g_dn_cclip[step], 1);      /* the leading half is the wounded man, the other one carries */
     ent_ms_id(me, ms_id_of(DN_STAND), 0.0f);
     g_dn_carry = step;
 }
@@ -9192,23 +9208,56 @@ static void dn_heal_tick(DWORD now, BYTE *me, int ps)
 /* the wounded man's side. Healed: we lie as before and the partner's avatar kneels over us - the syringe clips have a healer
  * for the first person only, seen from outside he would stand like a dummy. Carried: our own body stands (1 = do not lie
  * down) and goes along, the avatar walks as it does. */
+static int g_dn_vmode;               /* 1 healed, 2 carried */
 static int dn_victim(DWORD now, BYTE *me)
 {
-    static int mode;                 /* 1 healed, 2 carried */
+#define mode g_dn_vmode
+    static int step;
     static DWORD t;
     BYTE *av = ent_of(g_av_id);
     int want = g_dn_carried_t ? 2 : g_dn_help_t && (int)(now - g_dn_help_t) < 600 && g_dn_peer.help >> 4 >= 2 ? 1 : 0;
-    if (!av) want = 0;
+    if (!av || g_dn_state != 1) want = 0;
     if (want != mode) {
-        if (mode == 1 && g_av_dock) dn_tie(0);
+        if (mode == 1) dn_tie(0);
         if (mode) { g_av_dock = 0; pair_link(0); if (av) ent_ms_id(av, ms_id_of(DN_STAND), 0.0f); }
         if (want) pair_link(1);
-        if (want == 1) { dn_tie(2); ent_movement(av, DN_KNEEL); ent_ms_id(av, ms_id_of(DN_KNEEL), 0.0f); }
+        if (want == 1) dn_tie(2);
         if (want == 2) ent_ms_id(me, ms_id_of(DN_STAND), 0.0f);
-        logf_("downed: our side: %s", want == 1 ? "the partner kneels over us" : want == 2 ? "we are carried" : "the partner let us go");
-        mode = want; t = now;
-    } else if (mode == 1 && now - t > 300 && ent_ms_now(av) != ms_id_of(DN_KNEEL)) { ent_ms_id(av, ms_id_of(DN_KNEEL), 0.0f); t = now; }
+        logf_("downed: our side: %s", want == 1 ? "the partner works on us" : want == 2 ? "we are carried" : "the partner let us go");
+        mode = want; t = 0; step = 0;
+    }
+    /* his half of the pair, played on both bodies and ours put back at once: our half would lock the camera */
+    if (mode) {
+        int c = g_dn_peer.carry, id;
+        const char *nm = mode == 1 ? DN_INJ : g_dn_cclip[c >= 1 && c <= 4 ? c : 2];
+        id = ms_id_of(nm);
+        if (!t || (now - t > 300 && (ent_ms_now(av) != id || step != id))) {
+            ms_pair(0, nm, 1);
+            if (mode == 1) ent_ms_id(me, ms_id_of(g_dn_clips[0]), 3.0f); else ent_ms_id(me, ms_id_of(DN_STAND), 0.0f);
+            t = now | 1; step = id;
+        }
+        if (mode == 2) {             /* a standing body does not turn by itself under a forced clip: face where he faces */
+            static float q[4] __attribute__((aligned(16)));
+            float a = atan2f(g_remote.dir[1], g_remote.dir[0]) / 2;        /* dir is his right */
+            q[0] = q[1] = 0; q[2] = sinf(a); q[3] = cosf(a);
+            ((void (__attribute__((thiscall)) *)(void *, const float *, int))(g_base + 0x4DF660))(av, q, 0);
+            {   /* nor does it walk off an error of the place: pull it to the network one */
+                const float *c = (const float *)(av + 0x60);
+                float dx = g_remote.pos[0] - c[0], dy = g_remote.pos[1] - c[1], dz = g_remote.pos[2] - c[2], l = sqrtf(dx * dx + dy * dy), k = l > 2.0f ? 1.0f : 0.08f;
+                if (l > 0.05f) ((void (__attribute__((thiscall)) *)(void *, float, float, float))(g_base + 0x4E01B0))(av, c[0] + dx * k, c[1] + dy * k, c[2] + dz * k);
+            }
+        }
+    }
     return mode == 2;
+#undef mode
+}
+/* The avatar is in one of these scenes or has just left it: a weapon drawn now would be lost, the next forced clip of the body
+ * throws the draw away and the hands stay empty */
+static int dn_busy(DWORD now)
+{
+    static DWORD t;
+    if (dn_peer_state() == 1 || g_dn_heal || g_dn_carry || g_dn_vmode) t = now | 1;
+    return t && (int)(now - t) < 900;
 }
 static void dn_tick(DWORD now)
 {
@@ -9225,6 +9274,7 @@ static void dn_tick(DWORD now)
     }
     me = player_ready(g_net_id) ? entity_obj(g_net_id, &h) : NULL;
     if (h) (*(int *)((BYTE *)h + 8))--;
+    if (g_dn_vmode && g_dn_state != 1 && me) dn_victim(now, me);      /* lifted or dead: the partner is let go */
     cc = me ? dn_counters(me) : NULL;
     if (!cc) {     /* loading, menu, dead: a new start */
         if (g_dn_hc || g_dn_state) logf_("downed: our player is gone, state %d ends", g_dn_state);
@@ -9260,14 +9310,18 @@ static void dn_tick(DWORD now)
         }
         if (g_dn_carried_t) {        /* dragged: before the partner's feet; the count waits */
             static DWORD ct;
-            float fx = -g_remote.dir[1], fy = g_remote.dir[0], n = sqrtf(fx * fx + fy * fy), d[3];
+            float fx = *(float *)(me + 0x40), fy = *(float *)(me + 0x44), n = sqrtf(fx * fx + fy * fy), d[3];      /* our own front: he is before us whichever way we look */
             int i, over = (int)(now - g_dn_carried_t) > 500;
             if (now - ct < 200) g_dn_at += now - ct;
             ct = now;
             if (over) { logf_("downed: put down by the partner"); notice_w(L"Напарник вас опустил"); g_dn_carried_t = 0; }
-            if (n > 0.1f) {      /* where his machine shows us: 0.4 m to his left, 0.4 m ahead */
-                d[0] = g_remote.pos[0] + fx / n * 0.4f - fy / n * 0.4f; d[1] = g_remote.pos[1] + fy / n * 0.4f + fx / n * 0.4f; d[2] = g_remote.pos[2] + 0.05f;
-                for (i = 0; i < 3; i++) d[i] = *(float *)(me + 0x60 + 4 * i) + (d[i] - *(float *)(me + 0x60 + 4 * i)) * (over ? 1.0f : 0.25f);
+            if (n > 0.1f) {      /* behind his shoulder; from the avatar as we see it, not the newer network place */
+                BYTE *av = ent_of(g_av_id);
+                const float *o = av ? (const float *)(av + 0x60) : g_remote.pos;
+                float rx = g_dn_cpos[0], ahead = g_dn_cpos[1], up = g_dn_cpos[2];
+                if (over) { fx = -g_remote.dir[1]; fy = g_remote.dir[0]; n = 1.0f; rx = -0.4f; ahead = 0.4f; up = 0.05f; }      /* laid down at his feet */
+                d[0] = o[0] + fx / n * ahead + fy / n * rx; d[1] = o[1] + fy / n * ahead - fx / n * rx; d[2] = o[2] + up;
+                for (i = 0; i < 3; i++) d[i] = *(float *)(me + 0x60 + 4 * i) + (d[i] - *(float *)(me + 0x60 + 4 * i)) * (over ? 1.0f : g_dn_peer.carry == 1 ? 0.15f : 0.7f);
                 dn_move(d[0], d[1], d[2]);
             }
         }
@@ -9324,6 +9378,16 @@ static void dn_tick(DWORD now)
     }
     /* the partner's side: what to press, when close enough */
     dn_avatar(now);
+    {   /* After a scene the inventory has the weapon in the hands, but its model stays at the belt: the forced clips swallowed
+         * the draw. drawweapon_now plays the drawing state of the avatar's weapon graph, which moves the model to the hand */
+        static DWORD pend;
+        if (dn_busy(now)) pend = now | 1;
+        else if (pend && g_rx_weap[0] && !strcmp(g_rx_weap, g_av_weap) && (int)(now - pend) > 400) {
+            BYTE *pw = strncmp(g_rx_weap, "weapons.Mounted", 15) && strncmp(g_rx_weap, "gadgets.", 8) ? pawn_comp_of(g_av_id) : NULL;
+            pend = 0;
+            if (pw) { pawn_state_event(pw, 0x2A47E3A3u); logf_("downed: the avatar draws its weapon again"); }
+        }
+    }
     if (!g_dn_state) {
         float d = dn_peer_dist();
         static int gkey, ekey;
@@ -9333,10 +9397,19 @@ static void dn_tick(DWORD now)
         gkey = g; ekey = e;
         dn_heal_tick(now, me, ps);
         if (g_dn_carry) {
-            float x = *(float *)(me + 0x60), y = *(float *)(me + 0x64);
+            static DWORD mt;
+            static float mx, my;
+            float x = *(float *)(me + 0x60), y = *(float *)(me + 0x64), dx = x - mx, dy = y - my, l = sqrtf(dx * dx + dy * dy), dt = (now - mt) / 1000.0f;
+            /* a man on the shoulder is heavy: no faster than the carrying clip walks, and on the spot while lifting or lowering */
+            if (g_dn_cspeed > 0 && dt > 0 && dt < 0.2f) {
+                float m = (g_dn_carry == 1 || g_dn_carry == 4 ? 0.0f : g_dn_cspeed) * dt;
+                if (l > m && l < 1.0f) { x = mx + dx * m / l; y = my + dy * m / l; dn_move(x, y, *(float *)(me + 0x68)); }
+            }
+            if (dt > 0) { mt = now; mx = x; my = y; }
             if (ps != 1) dn_drop("no longer down");
             else if (!dn_partner()) dn_drop("the partner is gone");
-            else if (gp) { dn_drop("G"); near_t = now - 3000; }
+            else if (g_dn_carry == 4) { if (now - step_t > 300 && (now - step_t > 2600 || ent_ms_now(ent_of(g_av_id)) != ms_id_of(DN_K_DROP))) { dn_drop("G"); near_t = now - 3000; } }
+            else if (gp && g_dn_carry > 1) { dn_carry_clip(me, 4); dn_send(); step_t = now; }
             else if (now - step_t > (g_dn_carry == 1 ? 1600u : 350u)) {
                 float v = sqrtf((x - lx) * (x - lx) + (y - ly) * (y - ly)) * 1000.0f / (now - step_t);
                 int want = v > 0.4f ? 3 : 2;
