@@ -392,9 +392,12 @@ static unsigned g_sig_deny[32], g_sig_allow[32] = {
      * reloaded. Only these: "reload" itself asks for a reload of the avatar's own magazine */
     0xAF41179Bu, 0x3F456FDFu, 0x414979CBu, 0x4B4399E4u, 0x78D1783Du,
     0x7C95F3D8u,                   /* take_malaria_pill */
+    0x34860AD4u,                   /* start_malaria_major_attack: the avatar falls to its knees (mal_avatar_tick) */
 };
-static int g_sig_ndeny, g_sig_nallow = 11;
+static int g_sig_ndeny, g_sig_nallow = 12;
 static void door_target_send(void);
+static unsigned g_mal_cut = 3000;   /* malcut <ms> <force>: where the avatar's healing clip ends */
+static int g_mal_force = 1;
 static int sig_listed(const unsigned *l, int n, unsigned h);
 static int patch_iat(HMODULE m)
 {
@@ -1952,6 +1955,8 @@ static void native_cmd(const char *ln)
         int *nl = al ? &g_sig_nallow : &g_sig_ndeny;
         if (!sig_listed(l, *nl, (unsigned)a) && *nl < 32) l[(*nl)++] = (unsigned)a;
         logf_("%s %08lx (%d listed)", al ? "sigallow" : "sigdeny", a, *nl);
+    } else if (sscanf(ln, "malcut %u %d", &g_mal_cut, &g_mal_force) >= 1) {
+        logf_("malcut %u ms, force %d", g_mal_cut, g_mal_force);
     } else if (sscanf(ln, "drvdump %llu", &id) == 1) {
         /* drvdump <id>: the signals the current state (+0x18) of each of the pawn's state machines takes (FUN_102ce5c0: state +0xC/+0x10,
          * 0x24 bytes each, signal at +0x10, state time +0x2C), the queue (+0x1C/+0x20) and the pawn's flags */
@@ -6694,6 +6699,87 @@ static void sig_send(void)
     sendto(g_ns, (char *)&k, sizeof k, 0, (struct sockaddr *)&g_peer, sizeof g_peer);
     g_sig_tx++;
 }
+static void sig_push(unsigned h, DWORD now)
+{
+    memmove(g_sig_hist, g_sig_hist + 1, (SIG_N - 1) * 4);
+    g_sig_hist[SIG_N - 1] = h; g_sig_seq++; g_sig_new_t = now;
+    sig_send(); g_sig_sent_t = now;
+}
+/* ---- malaria attack on the avatar. The third-person clips are longer than the player's (15.5 s each against 8.2 s down
+ * and 5.3 s healing) and go on into other poses: after 6.8 s the falling clip leaves all fours, after 3 s the healing
+ * one (it gets up, throws the bottle away) falls down again. So those two states are ended there. The state between
+ * them (all fours, looped) is the only one that takes the pill: a pill that comes earlier waits for it. ---- */
+#define SIG_MAL_PILL 0x7C95F3D8u
+#define SIG_MAL_OVER 0x3774F289u      /* ours, not the game's: the peer is out of its attack, with a pill or without */
+#define ANIM_MAL_IN 0x8F16201Cu       /* CGOStateAnim animStateID (+0x68) = CRC32 of pawn_generic_malaria_attack_in (lower case) */
+#define ANIM_MAL_LOOP 0x74FDE87Du     /* .._attack */
+#define ANIM_MAL_HEAL 0x8D073684u     /* .._healground */
+static DWORD g_mal_pill_t;            /* the peer took a pill, the avatar not yet */
+static int g_mal_over, g_mal_body = -1;
+static BYTE *pawn_state_by_id(unsigned long long id)
+{
+    void *hd = NULL;
+    BYTE *obj = id ? entity_obj(id, &hd) : NULL, *st = obj ? pawn_state_of(obj) : NULL;
+    if (hd) (*(int *)((BYTE *)hd + 8))--;
+    return st;
+}
+static unsigned mal_anim(const BYTE *st)
+{
+    unsigned a;
+    if (!st || IsBadReadPtr(st, 0x94) || *(unsigned *)st != (unsigned)(g_base + 0xF482C0)) return 0;
+    a = *(unsigned *)(st + 0x68);
+    return a == ANIM_MAL_IN || a == ANIM_MAL_LOOP || a == ANIM_MAL_HEAL ? a : 0;
+}
+/* end an animation state now: FUN_102ce420 counts by the length (+0x58, here the clip's) unless +0x61 is set, so the next
+ * update counts it as played once and it takes its normal way out, with its end events */
+static void state_finish(BYTE *st)
+{
+    if (IsBadWritePtr(st, 0x94)) return;
+    *(float *)(st + 0x58) = 0.001f; st[0x61] = 0;
+}
+/* xIdle asks for the normal body move state (layer 0) itself, but blends into it so slowly that the old clip goes on for
+ * seconds: the avatar fell to its knees again with its weapon up. Asked for once more with the force flag */
+static void mal_body_back(BYTE *obj)
+{
+    const unsigned *v = npc_animvars(obj);
+    int cur = v ? *(const int *)((const BYTE *)v - 0x10 + 0x220) : -1;
+    BYTE *ac = ((BYTE *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDF190));
+    if (g_siglog) logf_("mal: avatar body %x, before the attack %x", cur, g_mal_body);
+    if (ac && g_mal_body >= 0 && g_mal_force) ((void (__attribute__((thiscall)) *)(void *, int, int, int, float))(g_base + 0x51F500))(ac, g_mal_body, 0, 1, 0.0f);
+}
+static void mal_avatar_tick(DWORD now)
+{
+    static BYTE *ls;
+    static unsigned la;
+    static DWORD lt, back_t;
+    BYTE *st = g_av_id ? pawn_state_by_id(g_av_id) : NULL, *pw;
+    unsigned a = mal_anim(st);
+    if (st != ls || a != la) {
+        if (g_siglog && (a || la)) logf_("mal: avatar %08x -> %08x after %lu ms", la, a, (unsigned long)(now - lt));
+        if (la && !a && st) back_t = now | 1;
+        ls = st; la = a; lt = now;
+    }
+    if (st && !a) {
+        void *hd = NULL;
+        BYTE *obj = entity_obj(g_av_id, &hd);
+        if (hd) (*(int *)((BYTE *)hd + 8))--;
+        if (obj && !back_t) { const unsigned *v = npc_animvars(obj); int c = v ? *(const int *)((const BYTE *)v - 0x10 + 0x220) : -1; if (c >= 0) g_mal_body = c; }
+        else if (obj && (int)(now - back_t) > 50) { mal_body_back(obj); back_t = 0; }
+    }
+    if (g_mal_pill_t && (int)(now - g_mal_pill_t) > 5000) g_mal_pill_t = 0;
+    if (!a) { g_mal_over = 0; return; }
+    if (a == ANIM_MAL_IN) { if (now - lt > 6800 || g_mal_pill_t || g_mal_over) state_finish(st); }
+    else if (a == ANIM_MAL_HEAL) { g_mal_pill_t = 0; if (now - lt > g_mal_cut || g_mal_over) state_finish(st); }
+    else if ((g_mal_pill_t || g_mal_over) && state_takes(st, SIG_MAL_PILL) && (pw = pawn_comp_of(g_av_id))) pawn_state_event(pw, SIG_MAL_PILL);
+}
+/* our own player left its attack: tell the peer, a death or a reload sends no signal of its own */
+static void mal_player_tick(DWORD now)
+{
+    static int in;
+    int m = mal_anim(player_ready(g_net_id) ? pawn_state_by_id(g_net_id) : NULL) != 0;
+    if (in && !m && g_sigsync) { sig_push(SIG_MAL_OVER, now); if (g_siglog) logf_("mal: our attack is over -> peer"); }
+    in = m;
+}
 static void sig_rx(const SigPkt *k)
 {
     unsigned i, s0;
@@ -6709,6 +6795,8 @@ static void sig_rx(const SigPkt *k)
         if (g_siglog) logf_("sig: avatar <- %08x (seq %u)%s, own reload signals dropped %u", k->hash[i], s0 + i, pw ? "" : ", no avatar", g_sig_dropped);
         if (k->hash[i] == 0x3F456FDFu || k->hash[i] == 0x414979CBu) g_sig_rl_t = GetTickCount() | 1;
         else if (k->hash[i] == 0x4B4399E4u || k->hash[i] == 0x78D1783Du) g_sig_rl_t = 0;
+        if (k->hash[i] == SIG_MAL_OVER) { g_mal_over = 1; continue; }
+        if (k->hash[i] == SIG_MAL_PILL && mal_anim(pw ? pawn_state_by_id(g_av_id) : NULL)) { g_mal_pill_t = GetTickCount() | 1; continue; }
         g_sig_inrx = 1;
         if (pw) pawn_state_event(pw, k->hash[i]);
         g_sig_inrx = 0;
@@ -6870,6 +6958,7 @@ static void sig_tick(DWORD now)
     }
     {
         static DWORD pl_t;
+        mal_avatar_tick(now); mal_player_tick(now);
         if (g_plylog && now - pl_t >= 2000) { pl_t = now; ply_callers(); }
     }
     while (g_sig_r != g_sig_w) {
@@ -6890,11 +6979,7 @@ static void sig_tick(DWORD now)
             if (++nother <= 400) logf_("sig: other %p %08x from D+%X", d, h, c);
         }
         if (tx && (h == 0x33111508u || h == 0xC4A5E460u || h == 0x9F347422u)) door_target_send();
-        if (tx) {
-            memmove(g_sig_hist, g_sig_hist + 1, (SIG_N - 1) * 4);
-            g_sig_hist[SIG_N - 1] = h; g_sig_seq++; g_sig_new_t = now;
-            sig_send(); g_sig_sent_t = now;
-        }
+        if (tx) sig_push(h, now);
     }
     /* UDP can drop one: repeat the last packet twice, 100 ms apart */
     if (g_sig_seq && now - g_sig_new_t < 250 && now - g_sig_sent_t >= 100) { sig_send(); g_sig_sent_t = now; }

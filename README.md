@@ -22,7 +22,7 @@ over Steam. The newest work (enemies, NPC fights) has not been run on two PCs ye
 | Area | State |
 |---|---|
 | Joining | Works (two PCs): Story Mode > Cooperative menu row, Steam friend lobby, Steam "Join Game"; the joiner loads the host's save; reload together |
-| Partner avatar | Works: walking and running animations, heading, weapons with switch animations, shots, reloading, grenade throw, malaria pills, doors, map and GPS in the hand. Syringe and malaria attack are not shown |
+| Partner avatar | Works: walking and running animations, heading, weapons with switch animations, shots, reloading, grenade throw, malaria attacks (falls to all fours, takes the pill, gets up), doors, map and GPS in the hand. Syringe is not shown |
 | Player hits | Works: a hit on the other player's avatar damages that player |
 | Vehicles | Works on one PC: both players in one car, seats with animations |
 | Time of day | Synced from the host |
@@ -58,7 +58,7 @@ between two PCs on different networks over Steam.
 - **Shots and hits**: the avatar fires where the other player fired, and a hit on the avatar damages that player.
   Two PCs.
 - **Grenade throws and doors** play on the avatar; a door opens for both. One PC.
-- **Reloading** (magazines and shell by shell) **and malaria pills** play on the avatar. One PC.
+- **Reloading** (magazines and shell by shell) **and malaria attacks with the pill** play on the avatar. One PC.
 - **The other player's arrow on the map**: the host's arrow is green, the joiner's yellow (a new map icon built from
   the game's own arrow). Two PCs.
 - **Vehicles**: a car driven by one player moves for the other; the avatar gets in, drives and gets out with the
