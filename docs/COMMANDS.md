@@ -30,12 +30,18 @@ host's `coop_auto.txt` (`worldsync join;...` for the joiner); `start-coop` adds 
 | `vkey <DIK code, hex> [ms]` | test: press a key inside the game even when its window is in the background; needs a file `coop_vkeys.txt` next to the probe at start |
 | `voice 0\|1\|2` | shouts when wounded: off, the other player's avatar only, our own player too (default 2; on the host the avatar needs `avai 1`). `voicelog 1\|2` logs it |
 | `beside <archetype> <right> <back>` | test: spawn an archetype next to the avatar, facing us, to compare looks in the same light |
-| `downed 0\|1` | falling instead of dying; the partner heals with E or drags with G (default 1) |
+| `downed 0\|1` | falling instead of dying; the partner heals with E or carries with G (default 1) |
 | `syringes <n>` | set the number of our syringes (test) |
 | `entms <avatar\|me> <movement> <layer> <force> <from s>` | load a movement by name and play it on the avatar or our player |
 | `mstree <movement>` | the clip tree of a move state, raw |
 | `avdock 0\|1 <forward> <left> <up> <turn>` | hold the avatar at a place relative to our player |
 | `hurtme <amount>` | test: our player takes a hit from the avatar |
+| `mspair <me\|avatar> <movement> [0\|1]` | test: a two-person clip on our player and the avatar, the named one leads; 1 = the clip may move them |
+| `avpair 0\|1\|2\|3` | test: make the avatar and our player scene partners (1 collision off, 2 pawn keys, 3 both) |
+| `mshold <me\|avatar> <movement\|0>` | test: keep a body clip |
+| `dntie <right> <ahead> <up>`, `dnvdock <right> <ahead> <up> <turn>` | where the carried partner hangs; where the healer kneels beside the wounded player |
+| `pairst` | log both bodies: clip, position, axes, and our camera |
+| `vmouse <dx> <dy>` | test: one mouse move inside the game, same rules as `vkey` |
 | `hitsync 0\|1` | hit sync between players and NPCs (default 1) |
 | `vehsync 0\|1` | vehicle sync (default 1) |
 | `sigsync 0\|1`, `doorsync 0\|1` | replay of the other player's grenade throw and doors |

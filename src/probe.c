@@ -594,6 +594,7 @@ static void vkey_cmd(int key, int ms);
 static void dn_hurtme(int amount);
 static void dn_set(int on);
 static volatile LONG g_vk_key, g_vk_stage;
+static void vmouse_cmd(int x, int y);
 static int g_voice, g_voicelog;
 static char g_beside[64];
 
@@ -1219,6 +1220,13 @@ static int g_av_dock;
 static float g_av_dockp[4];
 static void ms_tree(const char *name);
 static int *dn_syringes(void);
+static void pair_link(int on);
+static void ms_hold(int who, const char *name);
+static int ms_pair(int lead, const char *name, int disp);
+static void dn_tie(int on);
+static float g_dn_tiep[3], g_dn_vdock[4];
+static int g_dn_carry;
+static int ent_ms_now(BYTE *obj);
 static void native_cmd(const char *ln)
 {
     unsigned long long id, k0x;
@@ -2053,9 +2061,50 @@ static void native_cmd(const char *ln)
         }
     } else if (sscanf(ln, "pawnsig %llu %lx", &id, &a) == 2) {
         /* pawnsig <id> <signal crc32>: a signal for the pawn's GO state machine (e.g. b2b02045 entervehicle_new) */
-        BYTE *pw = pawn_comp_of(id == 1 ? g_net_id : id);
+        BYTE *pw = pawn_comp_of(id == 1 ? g_net_id : id == 2 ? g_av_id : id);
         if (pw) pawn_state_event(pw, (unsigned)a);
         logf_("pawnsig %llu %08lx: %s", id, a, pw ? "sent" : "no pawn");
+    } else if (!strncmp(ln, "vmouse ", 7)) {
+        int mx = 0, my = 0;
+        if (sscanf(ln + 7, "%d %d", &mx, &my) == 2) vmouse_cmd(mx, my);
+    } else if (sscanf(ln, "dntie %f %f %f", &g_dn_tiep[0], &g_dn_tiep[1], &g_dn_tiep[2]) == 3) {
+        /* dntie <right> <ahead> <up>: where the carried man hangs; dnvdock <right ahead up turn>: the healer seen by the wounded */
+        if (g_dn_carry) dn_tie(1);
+        logf_("dntie %.2f %.2f %.2f", g_dn_tiep[0], g_dn_tiep[1], g_dn_tiep[2]);
+    } else if (sscanf(ln, "dnvdock %f %f %f %f", &g_dn_vdock[0], &g_dn_vdock[1], &g_dn_vdock[2], &g_dn_vdock[3]) == 4) {
+        if (g_av_dock) dn_tie(2);
+        logf_("dnvdock %.2f %.2f %.2f %.0f", g_dn_vdock[0], g_dn_vdock[1], g_dn_vdock[2], g_dn_vdock[3]);
+    } else if (!strcmp(ln, "pairst")) {
+        int w;
+        for (w = 0; w < 2; w++) {
+            void *h = NULL;
+            BYTE *o = entity_obj(w ? g_av_id : g_net_id, &h);
+            if (h) (*(int *)((BYTE *)h + 8))--;
+            if (o) logf_("pairst %s: clip %x, at %.2f %.2f %.2f, x axis %.2f %.2f, y axis %.2f %.2f", w ? "avatar" : "me", ent_ms_now(o), *(float *)(o + 0x60), *(float *)(o + 0x64), *(float *)(o + 0x68),
+                         *(float *)(o + 0x30), *(float *)(o + 0x34), *(float *)(o + 0x40), *(float *)(o + 0x44));
+            if (o && !w) {                     /* our camera in our own axes: right, ahead, up */
+                BYTE *mgr = *(BYTE **)(g_base + 0x1645578), **arr = mgr && *(unsigned *)(mgr + 8) ? *(BYTE ***)(mgr + 4) : NULL, *v = arr ? *(BYTE **)(arr[0] + 4) : NULL;
+                float *x = (float *)(o + 0x30), *y = (float *)(o + 0x40), *c = (float *)(v + 0x18), d0, d1;
+                if (!v) continue;
+                d0 = c[0] - *(float *)(o + 0x60); d1 = c[1] - *(float *)(o + 0x64);
+                logf_("pairst cam: at %.2f %.2f %.2f, looks %.2f %.2f %.2f, up %.2f %.2f", d0 * x[0] + d1 * x[1], d0 * y[0] + d1 * y[1], c[2] - *(float *)(o + 0x68),
+                      *(float *)(v + 0x58) * x[0] + *(float *)(v + 0x5C) * x[1], *(float *)(v + 0x58) * y[0] + *(float *)(v + 0x5C) * y[1], *(float *)(v + 0x60),
+                      *(float *)(v + 0x64) * x[0] + *(float *)(v + 0x68) * x[1], *(float *)(v + 0x64) * y[0] + *(float *)(v + 0x68) * y[1]);
+            }
+        }
+    } else if (!strncmp(ln, "mspair ", 7)) {
+        /* mspair <me|avatar> <movement> [0|1]: a two-person clip on both bodies, the named one leads */
+        char w[16] = "", m[80] = "";
+        int dp = 1;
+        sscanf(ln + 7, "%15s %79s %d", w, m, &dp);
+        ms_pair(!strcmp(w, "avatar"), m, dp);
+    } else if (!strncmp(ln, "mshold ", 7)) {
+        /* mshold <me|avatar> <movement|0>: keep a body clip, asked for again whenever the state machine changes it */
+        int w = !strncmp(ln + 7, "avatar", 6);
+        const char *m = strchr(ln + 7, ' ');
+        ms_hold(w, m && m[1] != '0' ? m + 1 : NULL);
+    } else if (sscanf(ln, "avpair %d", &n) == 1) {
+        pair_link(n);
     } else if (sscanf(ln, "bbset %llu %lx %llx", &id, &a, &k0x) == 3) {
         logf_("bbset %llu %08lx = %llx: %d, reads %llx", id, a, k0x, pawn_bb_set_u64(id, (unsigned)a, k0x), pawn_bb_u64(id, (unsigned)a));
     } else if (sscanf(ln, "vehgetin %llu %llu", &id, &k0x) == 2 || sscanf(ln, "vehgetout %llu %llu", &id, &k0x) == 2) {
@@ -2852,12 +2901,13 @@ static void npc_fire(BYTE *obj, const float *point)
 }
 
 /* per tick: position (with the test offset), velocity from consecutive packets, yaw for aim/body, fire origin/dir */
-static int g_av_dock;            /* the avatar is shown at a place relative to our player (cradled or carried) */
+static int g_av_dock;            /* 1: the avatar is shown at a place relative to our player (cradled or carried) */
 static float g_av_dockp[4];      /* forward, left, up (m), turn (degrees) */
 static void av_dock(float *p, float *yaw)
 {
     void *h = NULL;
-    BYTE *me = g_net_id ? entity_obj(g_net_id, &h) : NULL;
+    unsigned long long of = g_av_dock == 2 ? g_av_id : g_net_id;      /* 2: where it is, the clip alone moves it */
+    BYTE *me = of ? entity_obj(of, &h) : NULL;
     float x, y, n;
     if (h) (*(int *)((BYTE *)h + 8))--;
     if (!me) return;
@@ -7265,6 +7315,33 @@ static void pkg_walk(BYTE *n, unsigned pkg, unsigned *ids, int *cnt, int depth)
         } else if (depth < 12) pkg_walk(*(BYTE **)(n + 0x10), pkg, ids, cnt, depth + 1);
     }
 }
+/* Two-person clips (syns_ / synm_): one model is bound to the other and the pair of clips drives both. The game: cinematic
+ * beautifier FUN_1009ed00 reads the partner from blackboard key 4E9D49D7, FUN_10153da0 binds both ways. Bind = FUN_10493b30
+ * (thiscall model, partner model), free = FUN_10493b50(model); model = *(comp FDF918 + 0x160) */
+static BYTE *ent_model(unsigned long long id)
+{
+    void *hd = NULL;
+    BYTE *obj = id ? entity_obj(id, &hd) : NULL, *c;
+    if (hd) (*(int *)((BYTE *)hd + 8))--;
+    c = obj ? ((BYTE *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDF918)) : NULL;
+    return c && !IsBadReadPtr(c + 0x160, 4) ? *(BYTE **)(c + 0x160) : NULL;
+}
+/* 0 free, 1 the avatar follows our player, 2 both ways, 3 our player follows the avatar */
+static void pair_link(int on)
+{
+    typedef void (__attribute__((thiscall)) *bind_t)(void *model, void *other);
+    typedef void (__attribute__((thiscall)) *free_t)(void *model);
+    BYTE *av = ent_model(g_av_id), *me = ent_model(g_net_id);
+    logf_("pair: %d, avatar model %p, ours %p", on, av, me);
+    if (!av || !me) return;
+    { void **v = **(void ****)(me + 0x2C); logf_("pair: model %x, +2C %x, bind %x, free %x", (unsigned)((BYTE *)*(void **)me - g_base), (unsigned)((BYTE *)v - g_base), (unsigned)((BYTE *)v[0x60 / 4] - g_base), (unsigned)((BYTE *)v[0x64 / 4] - g_base)); }
+    /* as in FUN_1076e0a0: the leader (player) names the partner, the partner names nobody */
+    pawn_bb_set_u64(g_av_id, 0x4E9D49D7u, on == 1 || on == 2 ? g_net_id : ~0ULL);
+    pawn_bb_set_u64(g_net_id, 0x4E9D49D7u, on >= 2 ? g_av_id : ~0ULL);
+    if (!on) { ((free_t)(g_base + 0x493B50))(av); ((free_t)(g_base + 0x493B50))(me); return; }
+    if (on != 3) ((bind_t)(g_base + 0x493B30))(av, me);
+    if (on != 1) ((bind_t)(g_base + 0x493B30))(me, av);
+}
 /* mstree <movement>: the clip tree of a move state, raw (research: by which variable a clip is chosen) */
 static void ms_walk(BYTE *n, int depth)
 {
@@ -8732,7 +8809,9 @@ static DWORD g_dn_at, g_dn_total, g_dn_up_at, g_dn_last, g_dn_help_t, g_dn_done,
 static int g_dn_count;
 static int g_dn_map;             /* we pushed an action map: 1 down, 2 healing, 3 dragging */
 static volatile int g_dn_healing; /* we heal the other player: 1 with a syringe, 2 without */
-static int g_dn_carry;           /* we drag the other player */
+static int g_dn_carry;           /* we carry the other player: 1 lifting, 2 standing, 3 walking */
+static int g_dn_heal;            /* our part of the syringe scene: 1 asked for, 2 taking him in our arms, 3 holding, 4 injecting, 5 done, 6 leaving */
+static int g_dn_heal_syr;
 static DWORD g_dn_carried_t;     /* the other player drags us: last packet */
 static DwnPkt g_dn_peer;
 static DWORD g_dn_peer_t;
@@ -8809,6 +8888,66 @@ static void ent_ms_id(BYTE *obj, int id, float from)
     BYTE *ac = obj ? ((BYTE *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(obj, (void *)(g_base + 0xFDF190)) : NULL;
     if (ac && id >= 0) ((void (__attribute__((thiscall)) *)(void *, int, int, int, float))(g_base + 0x51F500))(ac, id, 0, 1, from);
 }
+/* A two-person clip on both bodies at once, as the state event does for clips of the kind "sync" (FUN_10ce98e0):
+ * FUN_10521eb0(leader's animation component, movement id, partner's component, force, displacement). lead: 0 us, 1 the avatar */
+static BYTE *ent_anim(unsigned long long id)
+{
+    void *h = NULL;
+    BYTE *o = id ? entity_obj(id, &h) : NULL;
+    if (h) (*(int *)((BYTE *)h + 8))--;
+    return o ? ((BYTE *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(o, (void *)(g_base + 0xFDF190)) : NULL;
+}
+static int ms_pair(int lead, const char *name, int disp)
+{
+    BYTE *me = ent_anim(g_net_id), *av = ent_anim(g_av_id);
+    void *h = NULL;
+    BYTE *o = entity_obj(g_net_id, &h);
+    int id, sync;
+    if (h) (*(int *)((BYTE *)h + 8))--;
+    if (!me || !av || !o) return 0;
+    ent_movement(o, name);
+    id = ms_id_of(name);
+    sync = id >= 0 && (((unsigned (__attribute__((cdecl)) *)(int))(g_base + 0x51F5A0))(id) & 0xFF);
+    logf_("mspair: %s -> %x, two-person %d, %s leads", name, id, sync, lead ? "avatar" : "we");
+    if (!sync) return 0;
+    ((void (__attribute__((thiscall)) *)(void *, int, void *, int, int))(g_base + 0x521EB0))(lead ? av : me, id, lead ? me : av, 1, disp);
+    return 1;
+}
+static BYTE *ent_of(unsigned long long id)
+{
+    void *h = NULL;
+    BYTE *o = id ? entity_obj(id, &h) : NULL;
+    if (h) (*(int *)((BYTE *)h + 8))--;
+    return o;
+}
+static char g_msh[2][64];        /* 0 our player, 1 the avatar */
+static void ms_hold(int who, const char *name)
+{
+    int i = 0;
+    if (name) for (; i < 63 && name[i] > ' '; i++) g_msh[who][i] = name[i];
+    g_msh[who][i] = 0;
+    logf_("mshold %s: %s", who ? "avatar" : "me", i ? g_msh[who] : "off");
+}
+static void ms_hold_tick(DWORD now)
+{
+    static DWORD ask[2];
+    static unsigned cnt[2];
+    int w;
+    for (w = 0; w < 2; w++) {
+        void *h = NULL;
+        BYTE *o;
+        int id, cur;
+        if (!g_msh[w][0] || now - ask[w] < 100) continue;
+        o = entity_obj(w ? g_av_id : g_net_id, &h);
+        if (h) (*(int *)((BYTE *)h + 8))--;
+        if (!o) continue;
+        ent_movement(o, g_msh[w]);
+        id = ms_id_of(g_msh[w]); cur = ent_ms_now(o); ask[w] = now;
+        if (id < 0 || cur == id) continue;
+        if (cnt[w]++ < 60) logf_("mshold %s: was %x, %s again", w ? "avatar" : "me", cur, g_msh[w]);
+        ent_ms_id(o, id, 0.0f);
+    }
+}
 /* weapon away and another set of keys, or back */
 static void dn_map(int what)
 {
@@ -8846,12 +8985,10 @@ static float dn_peer_dist(void)
     for (i = 0; i < 3; i++) d[i] = *(float *)(me + 0x60 + 4 * i) - g_remote.pos[i];
     return sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
 }
+/* packet: low nibble 1 with a syringe / 2 without, high nibble the step of the scene (g_dn_heal) */
 int dn_helping(void)
 {
-    int *sy;
-    if (g_dn_state || g_dn_carry || dn_peer_state() != 1 || dn_peer_dist() >= 3.2f || !key_down(0x12, 'E')) return 0;
-    sy = dn_syringes();
-    return sy && *sy > 0 ? 1 : 2;
+    return g_dn_heal ? (g_dn_heal << 4) | (g_dn_heal_syr ? 1 : 2) : 0;
 }
 static void dn_rx(const DwnPkt *k)
 {
@@ -8863,12 +9000,13 @@ static void dn_rx(const DwnPkt *k)
         if (k->state == 1) notice_player(g_peer_nick, L"ранен! Подойдите к нему");
     }
     if (g_dn_state == 1 && k->help) {
-        if (g_dn_help_t && now - g_dn_help_t < 400) g_dn_done += (now - g_dn_help_t) / (k->help == 2 ? 2 : 1);
-        else { logf_("downed: the partner heals us (%s)", k->help == 2 ? "no syringe" : "syringe"); notice_w(L"Напарник вас лечит"); }
+        if (g_dn_help_t && now - g_dn_help_t < 1000) g_dn_at += now - g_dn_help_t;      /* the count waits */
+        else { logf_("downed: the partner heals us (%s)", (k->help & 15) == 2 ? "no syringe" : "syringe"); notice_w(L"Напарник вас лечит"); }
+        if (k->help >> 4 == 5) g_dn_done = DN_HOLD;
         g_dn_help_t = now | 1;
     }
     if (g_dn_state == 1 && k->carry) {
-        if (!g_dn_carried_t) { logf_("downed: the partner drags us"); notice_w(L"Напарник вас тащит"); }
+        if (!g_dn_carried_t) { logf_("downed: the partner drags us"); notice_w(L"Напарник вас несёт"); }
         g_dn_carried_t = now | 1;
     }
 }
@@ -8915,7 +9053,15 @@ static void dn_get_up(DWORD now, float part)
     ent_ms_id(me, ms_id_of(DN_STAND), 0.0f);
     dn_map(0);
 }
-static const char *const g_dn_clips[] = { "pawn_player_rescue_fall", "pawn_hmrhealth_standtoknee", "pawn_hmrhealth_kneeexpire", "pawn_buddydown_buddyneutral", "pawn_buddydown_buddycall", "pawn_generic_healsyringe" };
+#define DN_C_ENTRY "pawn_buddydown_cradleentry"
+#define DN_C_IDLE "pawn_buddydown_cradleidle"
+#define DN_C_HEAL "pawn_buddydown_cradlegetheal"
+#define DN_K_LIFT "pawn_hmrhealth_lyingtocarry"
+#define DN_K_IDLE "pawn_hmrhealth_carryidle"
+#define DN_K_WALK "pawn_hmrhealth_carrywalk"
+#define DN_KNEEL "pawn_hmrhealth_kneeidle"
+static const char *const g_dn_clips[] = { "pawn_player_rescue_fall", "pawn_hmrhealth_standtoknee", "pawn_hmrhealth_kneeexpire", "pawn_buddydown_buddyneutral", "pawn_buddydown_buddycall",
+    DN_C_ENTRY, DN_C_IDLE, DN_C_HEAL, "pawn_buddydown_cradleexit", DN_K_LIFT, DN_K_IDLE, DN_K_WALK, DN_KNEEL };
 /* the avatar of a downed player: falls to its knees, onto its back, then lies propped up and calls now and then. The avatar's own
  * state machine asks for its standing clip again at times, so ours is asked for whenever another one shows */
 static void dn_avatar(DWORD now)
@@ -8932,6 +9078,7 @@ static void dn_avatar(DWORD now)
         if (t0) { logf_("downed: avatar up, body %x -> %x", ent_ms_now(av), ms_id_of(DN_STAND)); ent_ms_id(av, ms_id_of(DN_STAND), 0.0f); t0 = 0; }
         return;
     }
+    if (g_dn_heal || g_dn_carry) { if (t0) t0 = (now - 5000) | 1; last = 0; return; }
     if (!t0) { t0 = now | 1; last = 0; call_t = now; logf_("downed: avatar falls (body was %x)", ent_ms_now(av)); }
     t = now - t0;
     want = t < 1100 ? 1 : t < 2400 ? 2 : 3;
@@ -8944,12 +9091,124 @@ static void dn_avatar(DWORD now)
         ent_ms_id(av, id, 0.0f);
     }
 }
+/* ---- the game's own two-person scenes (kb/hits-damage.md). The healer's side of the syringe scene is the player's own state graph
+ * (BuddyDown_CradleEntry, _HealBuddy, _Exit); carrying is the pair of NPC clips pawn_hmrhealth_*: the wounded man plays his half,
+ * tied to us like HMRAttachVictim does, while our own body keeps walking freely */
+static void dn_signal(unsigned crc)
+{
+    typedef void *(__attribute__((thiscall)) *tags_t)(void *pawn);
+    typedef void (__attribute__((thiscall)) *ev_t)(void *tags, unsigned crc);
+    BYTE *pw = pawn_comp_of(g_net_id);
+    void *tags = pw ? ((tags_t)(*(void ***)pw)[0x78 / 4])(pw) : NULL;
+    if (tags) ((ev_t)(g_base + 0x29DA10))(tags, crc);
+    logf_("downed: signal %08x%s", crc, tags ? "" : " (no pawn)");
+}
+static float g_dn_tiep[3] = { -0.45f, 0.65f, 0.2f };      /* the carried man: right, ahead, up of us */
+static float g_dn_vdock[4] = { -0.8f, 0.0f, 0.0f, 270.0f };  /* the healer seen by the wounded man: right, ahead, up, turn */
+/* the avatar tied to our player: 1 at our left shoulder (carried), 2 kneeling at our left (he heals us); 0 = free again */
+static void dn_tie(int on)
+{
+    static float q[4] __attribute__((aligned(16)));
+    static const unsigned bone = 0xFFFFFFFFu;
+    const float *p;
+    float a;
+    void *ah = NULL, *mh = NULL;
+    BYTE *av = g_av_id ? entity_obj(g_av_id, &ah) : NULL, *me = entity_obj(g_net_id, &mh);
+    if (mh) (*(int *)((BYTE *)mh + 8))--;
+    if (!av || !me || !ah || !on) {
+        if (ah) (*(int *)((BYTE *)ah + 8))--;
+        if (av && me) ((void (__attribute__((thiscall)) *)(BYTE *, unsigned, unsigned))(g_base + 0x4E01D0))(me, (unsigned)g_av_id, (unsigned)(g_av_id >> 32));
+        return;
+    }
+    p = on == 1 ? g_dn_tiep : g_dn_vdock;
+    a = on == 1 ? 0 : g_dn_vdock[3] / 57.29578f / 2;
+    q[0] = q[1] = 0; q[2] = sinf(a); q[3] = cosf(a);
+    ((void (__attribute__((thiscall)) *)(void *, void *, const unsigned *, int, int))(g_base + 0x4E11B0))(me, ah, &bone, 0, 0);   /* takes the reference */
+    ((void (__attribute__((thiscall)) *)(void *, const float *, int))(g_base + 0x4DF660))(av, q, 0);
+    ((void (__attribute__((thiscall)) *)(void *, float, float, float))(g_base + 0x4E01B0))(av, p[0], p[1], p[2]);
+    /* the network position, still written every frame, agrees with the tie */
+    g_av_dockp[0] = p[1]; g_av_dockp[1] = -p[0]; g_av_dockp[2] = p[2]; g_av_dockp[3] = 0; g_av_dock = 1;
+}
+/* the next clip of the carried man; our own body goes on walking */
+static void dn_carry_clip(BYTE *me, int step)
+{
+    static const char *const c[4] = { "", DN_K_LIFT, DN_K_IDLE, DN_K_WALK, DN_KNEEL };
+    ms_pair(0, c[step], 1);
+    ent_ms_id(me, ms_id_of(DN_STAND), 0.0f);
+    g_dn_carry = step;
+}
 static void dn_drop(const char *why)
 {
     if (!g_dn_carry) return;
     logf_("downed: put down (%s)", why);
     g_dn_carry = 0; g_av_dock = 0;
+    dn_tie(0); pair_link(0);
     dn_map(0); dn_send();
+}
+static void dn_heal_end(const char *why, int leave)
+{
+    if (!g_dn_heal) return;
+    logf_("downed: syringe scene over (%s)", why);
+    if (leave) dn_signal(0x290A5536u);      /* BuddyDown_Exit */
+    g_dn_heal = 0; g_av_dock = 0; pair_link(0);
+    dn_send();
+}
+/* the healer's side, every tick */
+static void dn_heal_tick(DWORD now, BYTE *me, int ps)
+{
+    static DWORD t;
+    static int last;
+    int cur = ent_ms_now(me), in = cur >= 0 && (cur == ms_id_of(DN_C_ENTRY) || cur == ms_id_of(DN_C_IDLE) || cur == ms_id_of(DN_C_HEAL));
+    if (!g_dn_heal) { last = 0; return; }
+    if (g_dn_heal != last) { last = g_dn_heal; t = now; }
+    if (!dn_partner()) { dn_heal_end("the partner is gone", in); return; }
+    if (ps != 1) { dn_heal_end(g_dn_heal >= 5 ? "healed" : "no longer down", in && g_dn_heal != 5); return; }
+    switch (g_dn_heal) {
+    case 1:
+        if (cur == ms_id_of(DN_C_ENTRY)) g_dn_heal = 2;
+        else if (now - t > 2000) { dn_heal_end("the scene did not start", 0); return; }
+        break;
+    case 2:
+        if (cur == ms_id_of(DN_C_IDLE)) { g_dn_heal = 3; if (g_dn_heal_syr) dn_signal(0x8E9E0DEAu); }      /* BuddyDown_HealBuddy */
+        else if (!in || now - t > 15000) { dn_heal_end("broken off", in); return; }
+        break;
+    case 3:
+        if (cur == ms_id_of(DN_C_HEAL)) {
+            int *sy = dn_syringes();
+            if (sy && *sy > 0) { (*sy)--; logf_("downed: syringes %d left", *sy); }
+            g_dn_heal = 4;
+        } else if (!g_dn_heal_syr && now - t > 5000) { dn_signal(0x290A5536u); g_dn_heal = 5; }
+        else if (!in || now - t > 9000) { dn_heal_end("broken off", in); return; }
+        break;
+    case 4:
+        if (cur != ms_id_of(DN_C_HEAL) || now - t > 15000) g_dn_heal = 5;
+        break;
+    case 5:
+        if (now - t > 2500) { dn_heal_end("no answer", 0); return; }
+        break;
+    }
+    if (g_dn_heal != last) { logf_("downed: syringe scene step %d, clip %x, after %lu ms", g_dn_heal, cur, now - t); dn_send(); }
+}
+/* the wounded man's side. Healed: we lie as before and the partner's avatar kneels over us - the syringe clips have a healer
+ * for the first person only, seen from outside he would stand like a dummy. Carried: our own body stands (1 = do not lie
+ * down) and goes along, the avatar walks as it does. */
+static int dn_victim(DWORD now, BYTE *me)
+{
+    static int mode;                 /* 1 healed, 2 carried */
+    static DWORD t;
+    BYTE *av = ent_of(g_av_id);
+    int want = g_dn_carried_t ? 2 : g_dn_help_t && (int)(now - g_dn_help_t) < 600 && g_dn_peer.help >> 4 >= 2 ? 1 : 0;
+    if (!av) want = 0;
+    if (want != mode) {
+        if (mode == 1 && g_av_dock) dn_tie(0);
+        if (mode) { g_av_dock = 0; pair_link(0); if (av) ent_ms_id(av, ms_id_of(DN_STAND), 0.0f); }
+        if (want) pair_link(1);
+        if (want == 1) { dn_tie(2); ent_movement(av, DN_KNEEL); ent_ms_id(av, ms_id_of(DN_KNEEL), 0.0f); }
+        if (want == 2) ent_ms_id(me, ms_id_of(DN_STAND), 0.0f);
+        logf_("downed: our side: %s", want == 1 ? "the partner kneels over us" : want == 2 ? "we are carried" : "the partner let us go");
+        mode = want; t = now;
+    } else if (mode == 1 && now - t > 300 && ent_ms_now(av) != ms_id_of(DN_KNEEL)) { ent_ms_id(av, ms_id_of(DN_KNEEL), 0.0f); t = now; }
+    return mode == 2;
 }
 static void dn_tick(DWORD now)
 {
@@ -8959,6 +9218,7 @@ static void dn_tick(DWORD now)
     void *h = NULL;
     BYTE *me, *cc;
     char out[64];
+    ms_hold_tick(now);
     if (!g_hpset_orig && g_base && g_ns && g_ns != INVALID_SOCKET) {
         if (memcmp(g_base + 0x103F30, pro, sizeof pro)) { logf_("downed: unexpected code at 103F30, off"); g_hpset_orig = (void *)1; g_downed = 0; }
         else { g_hpset_orig = make_detour(g_base + 0x103F30, 9, (void *)hpset_hook, 1); logf_("downed: health setter hook on 103F30 installed"); }
@@ -8968,13 +9228,13 @@ static void dn_tick(DWORD now)
     cc = me ? dn_counters(me) : NULL;
     if (!cc) {     /* loading, menu, dead: a new start */
         if (g_dn_hc || g_dn_state) logf_("downed: our player is gone, state %d ends", g_dn_state);
-        g_dn_hc = NULL; g_dn_state = g_dn_want = g_dn_die = 0; g_dn_both_t = g_dn_pin_t = 0; g_dn_house = 0; g_dn_carry = g_av_dock = 0;
+        g_dn_hc = NULL; g_dn_state = g_dn_want = g_dn_die = 0; g_dn_both_t = g_dn_pin_t = 0; g_dn_house = 0; g_dn_carry = g_av_dock = g_dn_heal = 0;
         return;
     }
     g_dn_hc = *(BYTE **)(cc + 0x44);
     if (g_dn_blocked && !g_dn_die) { g_dn_blocked = 0; lua_eval("UnblockBuddyRescue() __out = 'ok'", out, sizeof out); logf_("downed: loaded, buddy rescue free again: %s", out); }
     if (!g_ns || g_ns == INVALID_SOCKET || !g_downed || (!g_dn_state && !g_dn_want && !g_dn_peer_t && !dn_partner())) return;
-    if (g_dn_map && !g_dn_state && !g_dn_carry && !dn_helping()) dn_map(0);      /* healing ended, or a load in between */
+    if (g_dn_map && !g_dn_state && !g_dn_carry) dn_map(0);      /* a load in between */
     if (now - load_t > 2000) {       /* the clips stay loaded while there is a partner */
         int i;
         load_t = now;
@@ -8985,29 +9245,29 @@ static void dn_tick(DWORD now)
         if (now - g_dn_last > 180000) g_dn_count = 0;
         g_dn_total = bleed[g_dn_count < 2 ? g_dn_count : 2]; g_dn_count++;
         g_dn_state = 1; g_dn_want = 0; g_dn_at = now; g_dn_done = 0; g_dn_help_t = 0; fall_t = 0; tell_t = 0; g_dn_both_t = 0; g_dn_carried_t = 0;
-        dn_drop("we are down too");
+        dn_drop("we are down too"); dn_heal_end("we are down too", 1);
         fall_id = ms_id_of(g_dn_clips[0]);
         dn_map(1);
         logf_("downed: we are down (time %u), %lu s to be lifted", g_dn_count, g_dn_total / 1000);
         dn_send();
     }
     if (g_dn_state == 1) {
-        if (!g_dn_die && (!fall_t || (ent_ms_now(me) != fall_id && (int)(now - fall_t) > 300))) {
+        if (!g_dn_die && dn_victim(now, me)) fall_t = now | 1;
+        else if (!g_dn_die && (!fall_t || (ent_ms_now(me) != fall_id && (int)(now - fall_t) > 300))) {
             if (fall_t) logf_("downed: our body was %x, lying down again", ent_ms_now(me));
             ent_ms_id(me, fall_id, fall_t ? 3.0f : 0.0f);
             fall_t = now | 1;
         }
         if (g_dn_carried_t) {        /* dragged: before the partner's feet; the count waits */
             static DWORD ct;
-            float fx = -g_remote.dir[1], fy = g_remote.dir[0], n = sqrtf(fx * fx + fy * fy), ahead = 1.5f, d[3], k;
+            float fx = -g_remote.dir[1], fy = g_remote.dir[0], n = sqrtf(fx * fx + fy * fy), d[3];
             int i, over = (int)(now - g_dn_carried_t) > 500;
             if (now - ct < 200) g_dn_at += now - ct;
             ct = now;
-            if (over) { ahead = 0.5f; logf_("downed: put down by the partner"); notice_w(L"Напарник вас опустил"); g_dn_carried_t = 0; }
-            if (n > 0.1f) {
-                d[0] = g_remote.pos[0] + fx / n * ahead; d[1] = g_remote.pos[1] + fy / n * ahead; d[2] = g_remote.pos[2] + 0.05f;
-                k = over ? 1.0f : 0.25f;
-                for (i = 0; i < 3; i++) d[i] = *(float *)(me + 0x60 + 4 * i) + (d[i] - *(float *)(me + 0x60 + 4 * i)) * k;
+            if (over) { logf_("downed: put down by the partner"); notice_w(L"Напарник вас опустил"); g_dn_carried_t = 0; }
+            if (n > 0.1f) {      /* where his machine shows us: 0.4 m to his left, 0.4 m ahead */
+                d[0] = g_remote.pos[0] + fx / n * 0.4f - fy / n * 0.4f; d[1] = g_remote.pos[1] + fy / n * 0.4f + fx / n * 0.4f; d[2] = g_remote.pos[2] + 0.05f;
+                for (i = 0; i < 3; i++) d[i] = *(float *)(me + 0x60 + 4 * i) + (d[i] - *(float *)(me + 0x60 + 4 * i)) * (over ? 1.0f : 0.25f);
                 dn_move(d[0], d[1], d[2]);
             }
         }
@@ -9066,34 +9326,42 @@ static void dn_tick(DWORD now)
     dn_avatar(now);
     if (!g_dn_state) {
         float d = dn_peer_dist();
-        static int healing, gkey, syr0;
-        static DWORD inj_t;
-        int l = dn_helping(), g = key_down(0x22, 'G'), press = g && !gkey, ps = dn_peer_state();
-        gkey = g;
+        static int gkey, ekey;
+        static DWORD step_t;
+        static float lx, ly;
+        int g = key_down(0x22, 'G'), e = key_down(0x12, 'E'), gp = g && !gkey, ep = e && !ekey, ps = dn_peer_state();
+        gkey = g; ekey = e;
+        dn_heal_tick(now, me, ps);
         if (g_dn_carry) {
+            float x = *(float *)(me + 0x60), y = *(float *)(me + 0x64);
             if (ps != 1) dn_drop("no longer down");
             else if (!dn_partner()) dn_drop("the partner is gone");
-            else if (press) { dn_drop("G"); near_t = now - 3000; }
-        } else if (ps == 1 && press && d < 3.2f && !l) {
-            logf_("downed: we drag the other player");
-            g_dn_carry = 1;
-            g_av_dockp[0] = 1.5f; g_av_dockp[1] = 0; g_av_dockp[2] = 0; g_av_dockp[3] = 180.0f; g_av_dock = 1;
-            dn_map(3); dn_send();
-            notice_w(L"Тащите напарника. G - опустить");
-        }
-        if (l && !healing) { dn_map(2); notice_w(l == 1 ? L"Лечите напарника: удерживайте E" : L"Шприцев нет, перевязка дольше: удерживайте E"); logf_("downed: we heal the other player (%d)", l); inj_t = l == 1 ? now | 1 : 0; { int *sy = dn_syringes(); syr0 = sy ? *sy : 0; } }
-        else if (ps == 1 && !l && !g_dn_carry && d < 3.2f && now - near_t > 4000) { near_t = now; notice_w(L"E (удерживать) - лечить, G - тащить"); }
-        if (!l && healing == 1) {        /* the clip takes one of our syringes in the middle: one if the other got up, none if not */
-            int *sy = dn_syringes();
-            if (sy) { *sy = syr0 - (ps != 1 && dn_partner() && syr0 > 0); logf_("downed: syringes %d -> %d", syr0, *sy); }
-        }
-        if (l && inj_t && (int)(now - inj_t) > 600) {        /* the weapon is away: the syringe in our hands */
-            BYTE *ac = ((BYTE *(__attribute__((thiscall)) *)(void *, void *))(g_base + 0x4E2CC0))(me, (void *)(g_base + 0xFDF190));
-            int id = ms_id_of(g_dn_clips[5]);
-            if (ac && id >= 0) ((void (__attribute__((thiscall)) *)(void *, int, int, int, float))(g_base + 0x51F500))(ac, id, 1, 1, 0.0f);
-            inj_t = 0;
-        }
-        healing = g_dn_healing = l;
+            else if (gp) { dn_drop("G"); near_t = now - 3000; }
+            else if (now - step_t > (g_dn_carry == 1 ? 1600u : 350u)) {
+                float v = sqrtf((x - lx) * (x - lx) + (y - ly) * (y - ly)) * 1000.0f / (now - step_t);
+                int want = v > 0.4f ? 3 : 2;
+                if (want != g_dn_carry) { dn_carry_clip(me, want); dn_send(); }
+                step_t = now; lx = x; ly = y;
+            }
+        } else if (ps == 1 && !g_dn_heal && d < 3.2f && (gp || ep)) {
+            if (gp) {
+                logf_("downed: we carry the other player");
+                dn_map(3);
+                pair_link(3); dn_carry_clip(me, 1); dn_tie(1);
+                step_t = now; lx = *(float *)(me + 0x60); ly = *(float *)(me + 0x64);
+                notice_w(L"Вы несёте напарника. G - опустить");
+            } else {
+                int *sy = dn_syringes();
+                g_dn_heal_syr = sy && *sy > 0; g_dn_heal = 1;
+                logf_("downed: we heal the other player (%s)", g_dn_heal_syr ? "syringe" : "no syringe");
+                if (!g_dn_heal_syr) notice_w(L"Шприцев нет, перевязка дольше");
+                g_av_dockp[0] = g_av_dockp[1] = g_av_dockp[2] = g_av_dockp[3] = 0; g_av_dock = 2;      /* the paired clip alone places him, as in the game */
+                pair_link(3);
+                dn_signal(0x9D0F1AEFu);      /* BuddyDown_CradleEntry */
+            }
+            dn_send();
+        } else if (ps == 1 && !g_dn_heal && d < 3.2f && now - near_t > 4000) { near_t = now; notice_w(L"E - вылечить, G - нести"); }
+        g_dn_healing = g_dn_heal ? 1 : 0;
     }
     {
         static DWORD sent;
@@ -9851,9 +10119,18 @@ static void vkey_cmd(int key, int ms)
     logf_("vkey: %02x for %d ms (reads so far: state %ld, data %ld, last stage %ld)", key, ms, g_vk_ns, g_vk_nd, g_vk_stage);
     g_vk_key = key & 255; g_vk_until = GetTickCount() + ms; g_vk_stage = 1;
 }
+/* vmouse <dx> <dy>: one mouse move through the game's own DirectInput mouse, same rules as vkey */
+static void *g_vm_dev;
+static volatile LONG g_vm_x, g_vm_y, g_vm_n, g_vm_sz;
 static HRESULT WINAPI h_did_state(void *dev, DWORD n, void *buf)
 {
     HRESULT r = o_did_state(dev, n, buf);
+    if (dev == g_vm_dev) { g_vm_n++; g_vm_sz = n; }
+    if (dev == g_vm_dev && (n == 16 || n == 20) && (g_vm_x || g_vm_y)) {
+        if (FAILED(r)) memset(buf, 0, n);
+        ((LONG *)buf)[0] += InterlockedExchange(&g_vm_x, 0); ((LONG *)buf)[1] += InterlockedExchange(&g_vm_y, 0);
+        return S_OK;
+    }
     if (dev != g_vk_dev || n != 256) return r;
     g_vk_ns++;
     if (!g_vk_stage) return r;
@@ -9865,6 +10142,13 @@ static HRESULT WINAPI h_did_state(void *dev, DWORD n, void *buf)
 static HRESULT WINAPI h_did_data(void *dev, DWORD sz, DWORD *od, DWORD *cnt, DWORD fl)
 {
     LONG st;
+    if (dev == g_vm_dev && od && cnt && *cnt && sz >= 16 && !(fl & 1) && (g_vm_x || g_vm_y)) {
+        int y = !g_vm_x;
+        memset(od, 0, sz);
+        od[0] = y ? 4 : 0; od[1] = (DWORD)InterlockedExchange(y ? &g_vm_y : &g_vm_x, 0); od[2] = GetTickCount(); od[3] = od[2];
+        *cnt = 1;
+        return S_OK;
+    }
     if (dev != g_vk_dev) return o_did_data(dev, sz, od, cnt, fl);
     g_vk_nd++;
     st = g_vk_stage;
@@ -9886,6 +10170,7 @@ static void *vt_set(void *obj, int slot, void *fn)
     VirtualProtect(vt + slot, 4, old, &old);
     return o;
 }
+static void vmouse_cmd(int x, int y) { logf_("vmouse: %d %d%s (state reads %ld of %ld bytes, move left %ld %ld)", x, y, g_vm_dev ? "" : " (no mouse)", g_vm_n, g_vm_sz, g_vm_x, g_vm_y); g_vm_x = x; g_vm_y = y; }
 static HRESULT WINAPI h_di_create(void *di, const GUID *g, void **dev, void *outer)
 {
     HRESULT r = o_di_create(di, g, dev, outer);
@@ -9895,6 +10180,11 @@ static HRESULT WINAPI h_di_create(void *di, const GUID *g, void **dev, void *out
         if ((o = vt_set(*dev, 10, (void *)h_did_data))) o_did_data = o;
         if (o_did_state && o_did_data) g_vk_dev = *dev;
         logf_("vkey: keyboard %p", *dev);
+    } else if (SUCCEEDED(r) && g->Data1 == 0x6F1D2B60) {   /* GUID_SysMouse; its class may share the keyboard's table */
+        if ((o = vt_set(*dev, 9, (void *)h_did_state)) && !o_did_state) o_did_state = o;
+        if ((o = vt_set(*dev, 10, (void *)h_did_data)) && !o_did_data) o_did_data = o;
+        g_vm_dev = *dev;
+        logf_("vkey: mouse %p", *dev);
     }
     return r;
 }
