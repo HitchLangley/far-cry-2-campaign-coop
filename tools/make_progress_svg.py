@@ -8,7 +8,7 @@ DATE = '2 January 2027'
 # (area, percent, weight in the overall figure): the campaign itself (missions, world) weighs more
 AREAS = [
     ('Joining and menu', 85, 1),
-    ('Partner avatar', 75, 1),
+    ('Partner avatar', 85, 1),
     ('Player hits', 80, 1),
     ('Vehicles', 60, 1),
     ('NPCs on the joiner', 55, 2),
@@ -18,8 +18,8 @@ AREAS = [
 ]
 STATS = [
     ('64 h', 'AI-assisted development'),
-    ('888', 'game test runs (92 h)'),
-    ('115', 'commits'),
+    ('892', 'game test runs (92 h)'),
+    ('116', 'commits'),
     ('23', 'days of work sessions'),
 ]
 

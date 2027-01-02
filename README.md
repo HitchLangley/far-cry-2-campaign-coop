@@ -10,7 +10,7 @@ Maintained by [HitchLangley](https://github.com/HitchLangley). Started from
 [MortyRei/fc2-coop-probe](https://github.com/MortyRei/fc2-coop-probe) (initial import, MIT);
 everything after that is developed here, on the `main` branch.
 
-<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 44% overall; joining 85%, partner avatar 75%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 64 h of AI-assisted development, 888 game test runs, 115 commits."></p>
+<p align="center"><img src="docs/progress.svg" width="840" alt="Progress estimate: 45% overall; joining 85%, partner avatar 85%, player hits 80%, vehicles 60%, NPCs on the joiner 55%, enemies attack the joiner 50%, world state 10%, missions 15%. 64 h of AI-assisted development, 892 game test runs, 116 commits."></p>
 
 The percentages are the maintainer's estimates (missions and world state weigh more in the overall figure); redraw with `python tools/make_progress_svg.py`.
 
@@ -22,7 +22,7 @@ over Steam. The newest work (enemies, NPC fights) has not been run on two PCs ye
 | Area | State |
 |---|---|
 | Joining | Works (two PCs): Story Mode > Cooperative menu row, Steam friend lobby, Steam "Join Game"; the joiner loads the host's save; reload together |
-| Partner avatar | Works: walking and running animations, heading, weapons with switch animations, shots, reloading, grenade throw, malaria attacks (falls to all fours, takes the pill, gets up), the syringe and wound healing, doors, map and GPS in the hand |
+| Partner avatar | Works: 19 looks (the twelve mercenaries and seven others), walking and running animations, heading, weapons with switch animations, shots, reloading, grenade throw, malaria attacks (falls to all fours, takes the pill, gets up), the syringe and wound healing, doors, map and GPS in the hand |
 | Player hits | Works: a hit on the other player's avatar damages that player |
 | Vehicles | Works on one PC: both players in one car, seats with animations |
 | Time of day | Synced from the host |
@@ -52,6 +52,11 @@ between two PCs on different networks over Steam.
 - **Notices in the game's corner**: "player … is joining / has left", with Steam names. Two PCs.
 
 ### The other player
+<p align="center"><img src="docs/avatar-looks.jpg" width="840" alt="18 of the 19 looks of the other player's avatar, in the game: the twelve mercenaries, a special forces soldier, a police officer, a cab driver and others"></p>
+
+- **Looks of the avatar**: you see the other player as their own character. A joiner who plays from the host's save has the
+  host's character, so their avatar becomes somebody else: one of seven strangers at random, kept for next time, or the name
+  in `coop_skin.txt` next to the probe (for example `Josip_Idromeno`). Their own arms do not change yet. One PC.
 - **Animated avatar**: walking, running, heading and aim from the other player, through the game's own network
   player code (it slid in an idle pose at the start). Two PCs.
 - **Weapons in the avatar's hands**, with the game's holster and draw animations when switching; the map and the GPS
@@ -119,7 +124,7 @@ and, on each PC, a Steam account that owns Far Cry 2 and is a friend of the othe
 2. **Entity library patch.** The avatar needs the network player archetype from the Far Cry 2 modding guide's
    "Pre-gathered Files (NO CHANGES)" patch (`patch.fat` / `patch.dat` in `Data_Win32`). On top of it,
    `tools/make_peer_arrow.py` adds the other player's map arrow and `tools/make_map_twosided.py` makes the hand map
-   visible from both sides. Game files are not shipped here; each tool builds the patch from your own copy.
+   visible from both sides, and `tools/make_avatar_skins.py` (run it last) adds the looks of the avatar. Game files are not shipped here; each tool builds the patch from your own copy.
 3. **Steam library.** `scripts/get-steam-api.ps1` downloads `steam_api64.dll` (Steamworks.NET, checked by SHA-256)
    for the relay.
 4. **Build or take the probe** (`dinput8.dll`, see Build below) and put it into the copy's `bin` folder.
@@ -159,6 +164,7 @@ or run `build.bat`. Copy `dinput8.dll` into the `bin` folder of the test copy (n
 | `tools/fcb.py` | read Dunia binary object files such as the entity libraries |
 | `tools/make_peer_arrow.py` | build a patch pair with the other player's yellow map arrow |
 | `tools/make_map_twosided.py` | build a patch pair whose hand map materials are two-sided |
+| `tools/make_avatar_skins.py` | build a patch pair with the 19 looks of the other player's avatar |
 | `tools/make_avatar_ai.py` | build a patch pair with `coop.PawnPlayerAI`, the avatar that host NPCs can fight (`avai 1`) |
 | `relay/fc2_relay.py` | the Steam relay that `start-coop` runs |
 | `scripts/*.ps1` | set up a copy, get the Steam library, start a session, Steam launch wrapper |

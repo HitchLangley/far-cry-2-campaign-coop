@@ -26,6 +26,7 @@ host's `coop_auto.txt` (`worldsync join;...` for the joiner); `start-coop` adds 
 | `worldsync host\|join\|off` | time of day from the host |
 | `npcsync host [radius]\|join\|off` | NPC sync role (radius default 80 m) |
 | `avmode np <archetype> [yaw] [x] [y]` / `avmode body` | how the other player's avatar is shown |
+| `skin <name>\|own` | how the other player sees you, e.g. `skin Josip_Idromeno`; kept in `coop_skin.txt` |
 | `hitsync 0\|1` | hit sync between players and NPCs (default 1) |
 | `vehsync 0\|1` | vehicle sync (default 1) |
 | `sigsync 0\|1`, `doorsync 0\|1` | replay of the other player's grenade throw and doors |

@@ -589,6 +589,7 @@ static int g_mislog = 1;             /* mislog 0|1|2: mission log (mis_install) 
 static void mis_dump(void);
 static int g_missync;
 static int *mis_wallet(void);
+static void skin_set(const char *n);
 static int g_cflog;                  /* cflog 0|1: ceasefire research log (cf_tick) */
 static int g_almsync = 1;            /* almsync 0|1: the joiner's town alarm raises the host's (ALM1, cf_tick) */
 static DWORD g_alm_pending;           /* host: an ALM1 arrived and the host's town is not alarmed yet */
@@ -1605,6 +1606,9 @@ static void native_cmd(const char *ln)
         logf_("beautprof %llu %08x: main %p (vt %08x) base %p (vt %08x)", id, h, *(void **)((BYTE *)bc + 0x28),
               *(void **)((BYTE *)bc + 0x28) ? **(unsigned **)((BYTE *)bc + 0x28) : 0, *(void **)((BYTE *)bc + 0x2C),
               *(void **)((BYTE *)bc + 0x2C) ? **(unsigned **)((BYTE *)bc + 0x2C) : 0);
+    } else if (strncmp(ln, "skin ", 5) == 0) {
+        char nm[40] = "";
+        sscanf(ln + 5, "%39s", nm); skin_set(nm);
     } else if (strncmp(ln, "avmode", 6) == 0) {
         /* avmode np [archetype] [yaw offset] [offset x] [offset y] | avmode body: how the network avatar is shown */
         char arch[96] = "";
@@ -5661,6 +5665,89 @@ static void ply_callers(void)
     g_ai_asks = g_ai_swaps = 0;
 }
 
+/* ---- looks of the avatar (SKN1). Each copy tells the other whom it looks like, and the avatar is spawned from coop.Av_<name>
+ * (host with avai 1: coop.AvAI_<name>), made by tools/make_avatar_skins.py. The name: `skin <name>` or coop_skin.txt next to the
+ * probe, else our own character. The joiner plays from the host's save and has the host's character: then it takes somebody who
+ * is nobody's buddy, by chance, and keeps that one (coop_skin.txt). ---- */
+#define SKN_MAGIC 0x314E4B53u      /* "SKN1" */
+typedef struct { unsigned magic; char name[32]; } SknPkt;
+static const char *const g_skin_strangers[] = { "SoF_Generic", "PoliceOfficer", "CabDriver", "APR_Informant", "XOD_Instructor", "Chief_Gendarme", "Radio_DJ" };
+static char g_skin[32], g_skin_own[32], g_peer_skin[32], g_skin_bad[32], g_skin_shown[32];
+static int g_skin_read;
+static DWORD g_skin_t, g_skin_wait;
+static int skin_ok(const char *n)
+{
+    return n[0] && strlen(n) < 32 && strspn(n, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789") == strlen(n);
+}
+static void skin_file(int wr)
+{
+    char path[MAX_PATH], b[32] = "";
+    FILE *f;
+    strcpy(path, g_natpath); strcpy(strrchr(path, '\\') + 1, "coop_skin.txt");
+    if (!(f = fopen(path, wr ? "wb" : "rb"))) return;
+    if (wr) fputs(g_skin, f);
+    else if (fscanf(f, "%31s", b) == 1 && skin_ok(b)) { strcpy(g_skin, b); logf_("skin: %s (coop_skin.txt)", g_skin); }
+    fclose(f);
+}
+static void skin_set(const char *n)            /* "own" = our character again */
+{
+    if (!strcmp(n, "own")) g_skin[0] = 0;
+    else if (skin_ok(n)) strcpy(g_skin, n);
+    else { logf_("skin: bad name"); return; }
+    g_skin_read = 1; g_skin_t = 0;
+    skin_file(1);
+    logf_("skin: %s", g_skin[0] ? g_skin : "our own character");
+}
+static void skin_rx(const SknPkt *k)
+{
+    char n[32];
+    memcpy(n, k->name, 32); n[31] = 0;
+    if (!skin_ok(n) || !strcmp(n, g_peer_skin)) return;
+    strcpy(g_peer_skin, n);
+    logf_("skin: the other player looks like %s", n);
+}
+static void skin_tick(DWORD now)
+{
+    SknPkt k;
+    if (!g_ns || !player_ready(g_net_id) || now - g_skin_t < 1000) return;
+    g_skin_t = now;
+    if (!g_skin_read) { g_skin_read = 1; skin_file(0); }
+    if (!g_skin_own[0]) {
+        char out[96], *d;
+        lua_eval("__out = tostring(GetEntityName(GetLocalPlayerId()))", out, sizeof out);
+        d = strrchr(out, '.'); d = d ? d + 1 : out;
+        strcpy(g_skin_own, !strcmp(d, "PawnPlayer") || !skin_ok(d) ? "Warren_Clyde" : d);     /* the plain archetype is Warren */
+        logf_("skin: our character is %s (%s)", g_skin_own, out);
+    }
+    if (!g_skin[0] && g_npc_role == 2 && !strcmp(g_skin_own, g_peer_skin)) {
+        LARGE_INTEGER q;
+        QueryPerformanceCounter(&q);
+        strcpy(g_skin, g_skin_strangers[(unsigned)(q.QuadPart >> 4) % (sizeof g_skin_strangers / sizeof *g_skin_strangers)]);
+        skin_file(1);
+        logf_("skin: the host is %s too, so we look like %s", g_skin_own, g_skin);
+    }
+    memset(&k, 0, sizeof k);
+    k.magic = SKN_MAGIC; strcpy(k.name, g_skin[0] ? g_skin : g_skin_own);
+    sendto(g_ns, (char *)&k, sizeof k, 0, (struct sockaddr *)&g_peer, sizeof g_peer);
+    if (g_av_id && g_av_np && strcmp(g_peer_skin, g_skin_shown) && strcmp(g_peer_skin, g_skin_bad)) {
+        logf_("skin: avatar %s -> %s", g_skin_shown[0] ? g_skin_shown : "(default)", g_peer_skin);
+        av_remove();
+    }
+}
+/* 0: no such look here (no patch) */
+static unsigned long long skin_spawn(float x, float y, float z, int ai)
+{
+    char code[256], out[64];
+    unsigned long long id;
+    if (!g_peer_skin[0] || !strcmp(g_peer_skin, g_skin_bad)) return 0;
+    snprintf(code, sizeof code, "__out = tostring(SpawnEntityFromArchetype('coop.Av%s_%s', %.3f, %.3f, %.3f, 0, 0, 0))", ai ? "AI" : "", g_peer_skin, x, y, z);
+    lua_eval(code, out, sizeof out);
+    id = strtoull(out, NULL, 10);
+    if (id == 0 || id == ~0ULL) { logf_("skin: no archetype coop.Av%s_%s here (%s), default look", ai ? "AI" : "", g_peer_skin, out); strcpy(g_skin_bad, g_peer_skin); return 0; }
+    strcpy(g_skin_shown, g_peer_skin);
+    return id;
+}
+
 static void av_tick(DWORD now)
 {
     av_init_ptr();
@@ -5696,7 +5783,20 @@ static void av_tick(DWORD now)
                 if (dx * dx + dy * dy < 1.5f * 1.5f) return;
             }
         }
+        if (!g_peer_skin[0]) { if (!g_skin_wait) g_skin_wait = now | 1; if ((int)(now - g_skin_wait) < 2500) return; }   /* an older probe sends none */
         g_av_lastspawn = now;
+        if (g_av_np && strstr(g_av_arch, "PawnPlayerNetwork")) {
+            int ai = g_avai && g_npc_role == 1;
+            g_skin_shown[0] = 0;
+            id = skin_spawn(g_remote.pos[0] + g_av_off[0], g_remote.pos[1] + g_av_off[1], g_remote.pos[2] + 1.0f, ai);
+            if (id) {
+                g_av_id = id;
+                logf_("avatar spawned%s: %llu, look %s", ai ? " with AI component" : "", id, g_skin_shown);
+                snprintf(code, sizeof code, "CDominoManager_GetInstance():SendRegisteredEventToEntity('%llu', 'CFCXCountersComponent_SetInvincible') __out = 'ok'", id);
+                lua_eval(code, out, sizeof out);
+                return;
+            }
+        }
         if (g_av_np && g_avai && g_npc_role == 1 && !g_avai_missing && strstr(g_av_arch, "PawnPlayerNetwork")) {
             /* host: coop.PawnPlayerAI = PawnPlayerNetwork + the player's CFCXAIComponent, so that the NPC AI can perceive the avatar */
             snprintf(code, sizeof code, "__out = tostring(SpawnEntityFromArchetype('coop.PawnPlayerAI', %.3f, %.3f, %.3f, 0, 0, 0))",
@@ -8396,6 +8496,7 @@ static void net_tick(void)
         if (r == 16 && rb.magic == 0x314D4C41u && g_npc_role == 2) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr && g_almsync) { g_alm_host = 1; g_alm_zone_rx = *(unsigned long long *)((BYTE *)&rb + 8); alm_set(*(unsigned long long *)((BYTE *)&rb + 8)); } continue; }
         if (r == 16 && rb.magic == 0x314D4C41u) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr && g_npc_role == 1 && g_almsync) { if (!g_alm_pending) logf_("almsync: the joiner's town is alarmed"); g_alm_pending = GetTickCount() | 1; alm_set(*(unsigned long long *)((BYTE *)&rb + 8)); } continue; }
         if (r == (int)sizeof(NpcHitPkt) && rb.magic == NHIT_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) npc_hit_apply((const NpcHitPkt *)&rb); continue; }
+        if (r == (int)sizeof(SknPkt) && rb.magic == SKN_MAGIC) { if (from.sin_addr.s_addr == g_peer.sin_addr.s_addr) skin_rx((const SknPkt *)&rb); continue; }
         if (r > 4 && r < 68 && rb.magic == NAM_MAGIC) {
             /* only while the peer's game is really there: after it left, its relay keeps sending the name for ~20 s and
              * every one of them showed "подключается" / "отключился" again */
@@ -8543,6 +8644,7 @@ static void net_tick(void)
     PT(9, npc_join_tick(now));
     PT(10, veh_tick(now));
     PT(11, sig_tick(now));
+    skin_tick(now);
     PT(12, door_tick(now));
     mis_tick(now);
     ac_tick(now);
